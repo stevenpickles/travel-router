@@ -22,6 +22,15 @@ if [[ "${PRIVATE_OVERLAY:-0}" == '1' ]]; then
   note 'PRIVATE OVERLAY ENABLED: do not publish the resulting artifacts'
 fi
 
+# Git preserves only the executable bit. Normalize sensitive target modes after
+# all overlays are merged so CI and local checkouts produce the same rootfs.
+if [[ -d "${overlay_dir}/etc/config" ]]; then
+  find "${overlay_dir}/etc/config" -type f -exec chmod 0600 {} +
+fi
+for executable_dir in "${overlay_dir}/etc/uci-defaults" "${overlay_dir}/usr/sbin"; do
+  [[ ! -d "${executable_dir}" ]] || find "${executable_dir}" -type f -exec chmod 0755 {} +
+done
+
 find "${overlay_dir}" -exec touch -h -d "@${OPENWRT_SOURCE_DATE_EPOCH}" {} +
 packages=$(package_arguments)
 command_file="${OUTPUT_DIR}/imagebuilder-command.txt"

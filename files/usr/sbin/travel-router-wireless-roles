@@ -1,0 +1,128 @@
+#!/bin/sh
+set -eu
+
+usage() {
+	cat <<'EOF'
+Usage:
+  travel-router-wireless-roles status
+  travel-router-wireless-roles assign AP_MAC WWAN_MAC COUNTRY
+  travel-router-wireless-roles assign-path AP_PHY_PATH WWAN_PHY_PATH COUNTRY
+  travel-router-wireless-roles clear
+
+Assignment keeps both interfaces disabled. Set an AP key and upstream credentials
+through LuCI or UCI before enabling either interface.
+EOF
+}
+
+die() {
+	echo "error: $*" >&2
+	exit 1
+}
+
+valid_mac() {
+	echo "$1" | grep -Eq '^[[:xdigit:]]{2}(:[[:xdigit:]]{2}){5}$'
+}
+
+valid_country() {
+	echo "$1" | grep -Eq '^[A-Z]{2}$' && [ "$1" != '00' ]
+}
+
+phy_for_mac() {
+	wanted=$(echo "$1" | tr 'A-F' 'a-f')
+	for address_file in /sys/class/ieee80211/phy*/macaddress; do
+		[ -r "${address_file}" ] || continue
+		address=$(tr 'A-F' 'a-f' <"${address_file}")
+		[ "${address}" != "${wanted}" ] || {
+			basename "$(dirname "${address_file}")"
+			return 0
+		}
+	done
+	return 1
+}
+
+validate_path() {
+	wanted=$1
+	for phy_device in /sys/class/ieee80211/phy*/device; do
+		[ -e "${phy_device}" ] || continue
+		actual=$(readlink -f "${phy_device}")
+		case "${actual}" in
+		*"${wanted}"*) return 0 ;;
+		esac
+	done
+	return 1
+}
+
+commit_roles() {
+	country=$1
+	uci set wireless.usb_ap.country="${country}"
+	uci set wireless.usb_ap.disabled='1'
+	uci set wireless.local_ap.disabled='1'
+	uci set wireless.usb_wwan.country="${country}"
+	uci set wireless.usb_wwan.disabled='1'
+	uci set wireless.upstream.disabled='1'
+	uci commit wireless
+	wifi reload >/dev/null 2>&1 || true
+	echo 'roles assigned; both radios remain disabled until credentials are configured'
+}
+
+status() {
+	for role in usb_ap usb_wwan; do
+		echo "${role}:"
+		echo "  macaddr: $(uci -q get wireless.${role}.macaddr || echo unset)"
+		echo "  path: $(uci -q get wireless.${role}.path || echo unset)"
+		echo "  country: $(uci -q get wireless.${role}.country || echo unset)"
+		echo "  disabled: $(uci -q get wireless.${role}.disabled || echo unset)"
+	done
+}
+
+case "${1:-}" in
+status) status ;;
+assign)
+	[ "$#" -eq 4 ] || die 'assign requires AP_MAC WWAN_MAC COUNTRY'
+	ap_mac=$(echo "$2" | tr 'A-F' 'a-f')
+	wwan_mac=$(echo "$3" | tr 'A-F' 'a-f')
+	country=$4
+	valid_mac "${ap_mac}" || die "invalid AP MAC address: ${ap_mac}"
+	valid_mac "${wwan_mac}" || die "invalid WWAN MAC address: ${wwan_mac}"
+	[ "${ap_mac}" != "${wwan_mac}" ] || die 'AP and WWAN MAC addresses must be different'
+	valid_country "${country}" || die 'country must be a two-letter uppercase ISO 3166-1 code other than 00'
+	ap_phy=$(phy_for_mac "${ap_mac}") || die "no current PHY has AP MAC ${ap_mac}"
+	wwan_phy=$(phy_for_mac "${wwan_mac}") || die "no current PHY has WWAN MAC ${wwan_mac}"
+	[ "${ap_phy}" != "${wwan_phy}" ] || die 'both MAC addresses resolve to the same PHY'
+	uci -q delete wireless.usb_ap.path || true
+	uci -q delete wireless.usb_wwan.path || true
+	uci set wireless.usb_ap.macaddr="${ap_mac}"
+	uci set wireless.usb_wwan.macaddr="${wwan_mac}"
+	commit_roles "${country}"
+	;;
+assign-path)
+	[ "$#" -eq 4 ] || die 'assign-path requires AP_PHY_PATH WWAN_PHY_PATH COUNTRY'
+	ap_path=$2
+	wwan_path=$3
+	country=$4
+	[ "${ap_path}" != "${wwan_path}" ] || die 'AP and WWAN paths must be different'
+	valid_country "${country}" || die 'country must be a two-letter uppercase ISO 3166-1 code other than 00'
+	validate_path "${ap_path}" || die "AP PHY path is not present: ${ap_path}"
+	validate_path "${wwan_path}" || die "WWAN PHY path is not present: ${wwan_path}"
+	uci -q delete wireless.usb_ap.macaddr || true
+	uci -q delete wireless.usb_wwan.macaddr || true
+	uci set wireless.usb_ap.path="${ap_path}"
+	uci set wireless.usb_wwan.path="${wwan_path}"
+	commit_roles "${country}"
+	;;
+clear)
+	for role in usb_ap usb_wwan; do
+		uci -q delete "wireless.${role}.macaddr" || true
+		uci -q delete "wireless.${role}.path" || true
+		uci -q delete "wireless.${role}.country" || true
+		uci set "wireless.${role}.disabled=1"
+	done
+	uci set wireless.local_ap.disabled='1'
+	uci set wireless.upstream.disabled='1'
+	uci commit wireless
+	wifi reload >/dev/null 2>&1 || true
+	echo 'wireless role assignments cleared'
+	;;
+-h|--help|'') usage ;;
+*) die "unknown command: $1" ;;
+esac

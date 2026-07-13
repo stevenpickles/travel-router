@@ -1,0 +1,76 @@
+#!/bin/sh
+set -eu
+
+section() {
+	printf '\n===== %s =====\n' "$1"
+}
+
+run_optional() {
+	if command -v "$1" >/dev/null 2>&1; then
+		"$@" 2>&1 || true
+	else
+		echo "$1: command not installed"
+	fi
+}
+
+section 'OpenWrt board'
+run_optional ubus call system board
+
+section 'USB devices (lsusb)'
+run_optional lsusb
+
+section 'USB devices with numeric identifiers (lsusb -nn)'
+run_optional lsusb -nn
+
+section 'USB topology (lsusb -t)'
+run_optional lsusb -t
+
+section 'Recent USB and wireless kernel messages'
+if command -v dmesg >/dev/null 2>&1; then
+	dmesg 2>&1 | grep -Ei 'usb|mt76|mt7612|wlan|ieee80211|firmware' | tail -n 200 || true
+fi
+
+section 'Wireless PHYs (iw phy)'
+run_optional iw phy
+
+section 'Wireless interfaces (iw dev)'
+run_optional iw dev
+
+section 'PHY identity, MAC, driver, and stable device path'
+for phy_dir in /sys/class/ieee80211/phy*; do
+	[ -d "${phy_dir}" ] || continue
+	phy=$(basename "${phy_dir}")
+	mac=unknown
+	[ ! -r "${phy_dir}/macaddress" ] || mac=$(cat "${phy_dir}/macaddress")
+	path=$(readlink -f "${phy_dir}/device" 2>/dev/null || echo unknown)
+	driver=$(basename "$(readlink -f "${phy_dir}/device/driver" 2>/dev/null || echo unknown)")
+	printf '%s mac=%s driver=%s path=%s\n' "${phy}" "${mac}" "${driver}" "${path}"
+done
+
+section 'OpenWrt wireless UCI sections'
+run_optional uci show wireless
+
+section 'OpenWrt wireless runtime status'
+run_optional ubus call network.wireless status
+
+section 'Suggested operator-confirmed role commands'
+set --
+for phy_dir in /sys/class/ieee80211/phy*; do
+	[ -r "${phy_dir}/macaddress" ] || continue
+	driver=$(basename "$(readlink -f "${phy_dir}/device/driver" 2>/dev/null || echo unknown)")
+	case "${driver}" in mt76*) set -- "$@" "$(cat "${phy_dir}/macaddress")" ;; esac
+done
+if [ "$#" -ge 2 ]; then
+	echo 'Verify the physical adapters, choose the roles, and replace CC with your regulatory country:'
+	echo "travel-router-wireless-roles assign $1 $2 CC"
+	echo "travel-router-wireless-roles assign $2 $1 CC"
+else
+	echo 'Fewer than two mt76-family PHYs were found; do not assign roles yet.'
+fi
+
+cat <<'EOF'
+
+Do not choose roles from radioN, wlanN, product text, or enumeration order.
+Prefer distinct permanent MAC addresses. Use fixed USB PHY paths only when the
+adapters do not expose distinct reliable MAC addresses.
+EOF

@@ -1,0 +1,151 @@
+#!/bin/sh
+set -eu
+
+ROLLBACK_DIR=/etc/travel-router
+NETWORK_BACKUP=${ROLLBACK_DIR}/network.rollback
+MODE_BACKUP=${ROLLBACK_DIR}/travel_router.rollback
+PID_FILE=/var/run/travel-router-ethernet-rollback.pid
+
+usage() {
+	cat <<'EOF'
+Usage:
+  travel-router-ethernet-mode status
+  travel-router-ethernet-mode lan [--rollback-after SECONDS|--no-rollback]
+  travel-router-ethernet-mode wan [--rollback-after SECONDS|--no-rollback]
+  travel-router-ethernet-mode confirm
+  travel-router-ethernet-mode rollback
+EOF
+}
+
+die() {
+	echo "error: $*" >&2
+	exit 1
+}
+
+contains_word() {
+	case " $1 " in *" $2 "*) return 0 ;; *) return 1 ;; esac
+}
+
+current_mode() {
+	uci -q get travel_router.ethernet.mode || echo unknown
+}
+
+validate_staged() {
+	ports=$(uci -q get network.br_lan.ports || true)
+	ethwan_device=$(uci -q get network.ethwan.device || true)
+	mode=$(uci -q get travel_router.ethernet.mode || true)
+	lan_has=0
+	wan_has=0
+	contains_word "${ports}" eth0 && lan_has=1
+	[ "${ethwan_device}" = eth0 ] && wan_has=1
+	[ $((lan_has + wan_has)) -eq 1 ] || die 'eth0 must belong to exactly one of LAN or Ethernet WAN'
+	case "${mode}" in
+	lan) [ "${lan_has}" -eq 1 ] || die 'LAN mode does not place eth0 in br-lan' ;;
+	wan) [ "${wan_has}" -eq 1 ] || die 'WAN mode does not assign eth0 to ethwan' ;;
+	*) die "invalid stored mode: ${mode}" ;;
+	esac
+}
+
+stop_timer() {
+	if [ -s "${PID_FILE}" ]; then
+		kill "$(cat "${PID_FILE}")" 2>/dev/null || true
+		rm -f "${PID_FILE}"
+	fi
+}
+
+status() {
+	echo "selected mode: $(current_mode)"
+	echo "br-lan ports: $(uci -q get network.br_lan.ports || echo none)"
+	echo "ethwan device: $(uci -q get network.ethwan.device || echo none)"
+	echo "ethwan protocol: $(uci -q get network.ethwan.proto || echo missing)"
+	[ ! -s "${PID_FILE}" ] || echo "rollback timer pid: $(cat "${PID_FILE}")"
+}
+
+restore_backup() {
+	[ -s "${NETWORK_BACKUP}" ] || die 'no saved Ethernet-mode rollback is available'
+	stop_timer
+	uci -q import network <"${NETWORK_BACKUP}"
+	if [ -s "${MODE_BACKUP}" ]; then
+		uci -q import travel_router <"${MODE_BACKUP}"
+	fi
+	validate_staged
+	uci commit network
+	uci commit travel_router
+	/etc/init.d/network reload
+	echo "rollback restored mode $(current_mode)"
+}
+
+apply_mode() {
+	requested=$1
+	timeout=$2
+	[ "${requested}" = lan ] || [ "${requested}" = wan ] || die "invalid mode: ${requested}"
+	[ "$(current_mode)" != "${requested}" ] || {
+		echo "Ethernet is already in ${requested} mode; no changes made"
+		exit 0
+	}
+
+	echo "Proposed change: move eth0 exclusively to ${requested}"
+	if [ "${requested}" = wan ]; then
+		echo 'WARNING: changing Ethernet to WAN can disconnect this management session' >&2
+	fi
+
+	mkdir -p "${ROLLBACK_DIR}"
+	uci export network >"${NETWORK_BACKUP}"
+	uci export travel_router >"${MODE_BACKUP}"
+
+	if [ "${requested}" = lan ]; then
+		uci -q del_list network.br_lan.ports='eth0' || true
+		uci add_list network.br_lan.ports='eth0'
+		uci -q delete network.ethwan.device || true
+		uci set network.ethwan.proto='none'
+		uci -q delete network.ethwan6.device || true
+		uci set network.ethwan6.proto='none'
+	else
+		uci -q del_list network.br_lan.ports='eth0' || true
+		uci set network.ethwan.device='eth0'
+		uci set network.ethwan.proto='dhcp'
+		uci set network.ethwan6.device='@ethwan'
+		uci set network.ethwan6.proto='dhcpv6'
+	fi
+	uci set travel_router.ethernet.mode="${requested}"
+	validate_staged
+	uci commit network
+	uci commit travel_router
+	/etc/init.d/network reload
+
+	if [ "${timeout}" -gt 0 ]; then
+		stop_timer
+		( sleep "${timeout}"; "$0" rollback --automatic ) >/dev/null 2>&1 &
+		echo $! >"${PID_FILE}"
+		echo "Mode changed to ${requested}; run '$0 confirm' within ${timeout} seconds or it will roll back"
+	else
+		echo "Mode changed to ${requested}; automatic rollback disabled"
+	fi
+}
+
+command=${1:-}
+case "${command}" in
+status) status ;;
+confirm)
+	stop_timer
+	rm -f "${NETWORK_BACKUP}" "${MODE_BACKUP}"
+	echo "confirmed mode $(current_mode)"
+	;;
+rollback) restore_backup ;;
+lan|wan)
+	timeout=120
+	shift
+	case "${1:-}" in
+	'') ;;
+	--no-rollback) timeout=0 ;;
+	--rollback-after)
+		[ "${2:-}" -ge 10 ] 2>/dev/null || die 'rollback timeout must be an integer of at least 10 seconds'
+		timeout=$2
+		;;
+	*) die "unknown option: ${1}" ;;
+	esac
+	apply_mode "${command}" "${timeout}"
+	;;
+-h|--help|'') usage ;;
+*) die "unknown command: ${command}" ;;
+esac

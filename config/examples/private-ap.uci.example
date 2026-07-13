@@ -1,0 +1,9 @@
+# Copy commands selectively to a private overlay; never commit a real key.
+uci set wireless.usb_ap.country='<TWO_LETTER_COUNTRY_CODE>'
+uci set wireless.local_ap.ssid='<PRIVATE_SSID>'
+uci set wireless.local_ap.key='<UNIQUE_WIFI_PASSPHRASE_AT_LEAST_16_CHARS>'
+uci set wireless.local_ap.encryption='sae-mixed'
+uci set wireless.local_ap.disabled='0'
+uci set wireless.usb_ap.disabled='0'
+uci commit wireless
+wifi reload

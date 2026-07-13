@@ -1,0 +1,31 @@
+config device 'br_lan'
+	option name 'br-lan'
+	option type 'bridge'
+	list ports 'eth0'
+
+config interface 'lan'
+	option device 'br-lan'
+	option proto 'static'
+	option ipaddr '192.168.50.1'
+	option netmask '255.255.255.0'
+	option ip6assign '60'
+
+config interface 'wwan'
+	option proto 'dhcp'
+	option metric '100'
+
+config interface 'wwan6'
+	option device '@wwan'
+	option proto 'dhcpv6'
+	option reqaddress 'try'
+	option reqprefix 'auto'
+
+config interface 'ethwan'
+	option proto 'none'
+	option metric '200'
+
+config interface 'ethwan6'
+	option proto 'none'
+
+config globals 'globals'
+	option ula_prefix 'auto'

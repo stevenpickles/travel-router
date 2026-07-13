@@ -1,0 +1,9 @@
+/build/
+/cache/
+/output/
+/private/
+*.swp
+*~
+.env
+.env.*
+!.env.example

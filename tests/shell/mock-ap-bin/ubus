@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+printf '%s\n' "$*" >>"${MOCK_UBUS_LOG:?}"
+if [[ $* == *'network.wireless up'* ]]; then
+  printf '%s\n' active >"${MOCK_AP_STATE_FILE:?}"
+fi

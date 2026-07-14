@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ ${1:-} == '-q' ]]; then
+  shift
+fi
+
+case ${1:-}:${2:-} in
+show:wireless)
+  printf '%s\n' \
+    'wireless.radio2=wifi-device' \
+    'wireless.wifinet0=wifi-iface'
+  ;;
+get:wireless.wifinet0.mode) printf '%s\n' 'ap' ;;
+get:wireless.wifinet0.disabled)
+  [[ ${MOCK_AP_DISABLED:-0} == '1' ]] && printf '%s\n' '1'
+  ;;
+get:wireless.wifinet0.network) printf '%s\n' 'lan' ;;
+get:wireless.wifinet0.device) printf '%s\n' 'radio2' ;;
+get:wireless.radio2.disabled)
+  [[ ${MOCK_RADIO_DISABLED:-0} == '1' ]] && printf '%s\n' '1'
+  ;;
+get:wireless.radio2.path) printf '%s\n' "${MOCK_AP_PATH:?}" ;;
+*)
+  printf 'mock uci: unsupported invocation: %s\n' "$*" >&2
+  exit 1
+  ;;
+esac

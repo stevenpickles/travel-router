@@ -70,7 +70,7 @@ Use Raspberry Pi Imager, choose **Use custom**, and select the generated `*-rpi-
 5. Attach the adapters and collect discovery output:
 
    ```sh
-   travel-router-radio-discovery | tee /tmp/travel-router-radio-discovery.txt
+   travel-router-wireless-diagnostics | tee /tmp/travel-router-wireless-diagnostics.txt
    ```
 
 6. Physically identify the two permanent MAC addresses and assign roles with your real regulatory country code:

@@ -3,10 +3,10 @@
 Run this before enabling either radio and save the complete output:
 
 ```sh
-travel-router-radio-discovery | tee /tmp/travel-router-radio-discovery.txt
+travel-router-wireless-diagnostics | tee /tmp/travel-router-wireless-diagnostics.txt
 ```
 
-The wrapper includes these required commands, which may also be run individually:
+The collector allowlists UCI and runtime fields, redacts SSIDs and credential values, and includes the required commands below. `travel-router-radio-discovery` is retained as a compatibility alias. Review the collected log excerpts before sharing them.\n\nThe required commands may also be run individually:
 
 ```sh
 lsusb
@@ -17,7 +17,7 @@ iw phy
 iw dev
 ubus call system board
 ubus call network.wireless status
-```
+```\n\nDo not share raw `uci show wireless` or raw `ubus call network.wireless status` output after credentials are configured: both can include Wi-Fi keys. Use the collector for shareable diagnostics.
 
 Also inspect stable identities and drivers:
 

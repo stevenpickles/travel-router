@@ -10,6 +10,8 @@ dhcp=${ROOT}/files/etc/config/dhcp
 firewall=${ROOT}/files/etc/config/firewall
 wireless=${ROOT}/files/etc/config/wireless
 
+grep -A4 "config interface 'loopback'" "${network}" | grep -Fq "option device 'lo'" || fail 'loopback interface is missing'
+grep -A4 "config interface 'loopback'" "${network}" | grep -Fq "option ipaddr '127.0.0.1'" || fail 'loopback address is missing'
 grep -Fq "option ipaddr '192.168.10.1'" "${network}" || fail 'LAN address is not pinned'
 grep -Fq "list ports 'eth0'" "${network}" || fail 'Ethernet is not LAN by default'
 grep -A3 "config interface 'ethwan'" "${network}" | grep -Fq "option proto 'none'" || fail 'Ethernet WAN must be inactive initially'

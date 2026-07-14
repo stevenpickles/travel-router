@@ -2,7 +2,7 @@
 
 | Logical network | Device/source | IPv4 | Firewall zone |
 |---|---|---|---|
-| `lan` | `br-lan`, private AP, and optionally `eth0` | `192.168.50.1/24` static | `lan` |
+| `lan` | `br-lan`, private AP, and optionally `eth0` | `192.168.10.1/24` static | `lan` |
 | `wwan` | assigned USB station | DHCP client | `wan` |
 | `ethwan` | `eth0` only in WAN mode | DHCP client | `wan` |
 

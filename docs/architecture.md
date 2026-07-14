@@ -1,6 +1,6 @@
 # Architecture
 
-The Pi routes a trusted `lan` zone to an untrusted `wan` zone. `lan` is `br-lan` at `192.168.50.1/24`; the private AP joins that bridge. Both `wwan` and `ethwan` are DHCP clients in the same firewall zone, but Ethernet is physically assigned to only one side at a time.
+The Pi routes a trusted `lan` zone to an untrusted `wan` zone. `lan` is `br-lan` at `192.168.10.1/24`; the private AP joins that bridge. Both `wwan` and `ethwan` are DHCP clients in the same firewall zone, but Ethernet is physically assigned to only one side at a time.
 
 IPv4 uses firewall4 masquerading. IPv6 is intentionally retained: `wwan6` and `ethwan6` request DHCPv6 service and LAN advertises delegated prefixes. There is no NAT66. If an upstream does not delegate a prefix, clients retain local ULA connectivity but do not gain routed IPv6 through that uplink.
 

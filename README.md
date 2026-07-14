@@ -32,7 +32,7 @@ flowchart LR
   Hotel[Hotel Wi-Fi] -->|USB station / wwan| WAN[firewall4 wan zone]
   Ethernet[Pi eth0] -->|selectable ethwan| WAN
   WAN -->|NAT for IPv4| Router[Pi 4B]
-  Router --> LAN[br-lan / 192.168.50.1]
+  Router --> LAN[br-lan / 192.168.10.1]
   LAN -->|USB AP| Clients[Private clients]
   Ethernet -->|default LAN mode| LAN
 ```
@@ -64,8 +64,8 @@ Never upload private build artifacts.
 Use Raspberry Pi Imager, choose **Use custom**, and select the generated `*-rpi-4-squashfs-factory.img.gz`. Do not write media while it is mounted. See [docs/flashing.md](docs/flashing.md).
 
 1. Leave both USB Wi-Fi adapters disconnected for the first management login.
-2. Connect a laptop directly to Pi Ethernet and boot. The laptop should receive `192.168.50.100–249`.
-3. Open `https://192.168.50.1/`; accept the one-time self-signed-certificate warning.
+2. Connect a laptop directly to Pi Ethernet and boot. The laptop should receive `192.168.10.100–249`.
+3. Open `https://192.168.10.1/`; accept the one-time self-signed-certificate warning.
 4. Log in as `root` with an empty password and immediately set a unique root password. Until this is done, treat the Ethernet cable as a trusted local console.
 5. Attach the adapters and collect discovery output:
 

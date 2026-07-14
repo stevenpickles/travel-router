@@ -14,12 +14,12 @@ Pass criteria: shell syntax and ShellCheck succeed; secret scan is clean; requir
 
 ## Level 2 — static OpenWrt configuration
 
-Pass criteria: LAN is `192.168.50.1/24`; DHCP is `.100–.249`; `eth0` belongs to exactly one mode; firewall has only LAN→WAN forwarding and WAN masquerading; ports 22/80/443 are not admitted from WAN; both wireless roles and interfaces start disabled; no key/SSID other than the generic local SSID is embedded; DHCPv6 aliases and ICMPv6 control policy are intentional.
+Pass criteria: LAN is `192.168.10.1/24`; DHCP is `.100–.249`; `eth0` belongs to exactly one mode; firewall has only LAN→WAN forwarding and WAN masquerading; ports 22/80/443 are not admitted from WAN; both wireless roles and interfaces start disabled; no key/SSID other than the generic local SSID is embedded; DHCPv6 aliases and ICMPv6 control policy are intentional.
 
 ## Level 3 — target smoke tests
 
 1. Boot and capture `ubus call system board`, `logread`, and `dmesg`.
-2. Direct laptop Ethernet receives a `.100–.249` lease; ping and DNS to `192.168.50.1` work.
+2. Direct laptop Ethernet receives a `.100–.249` lease; ping and DNS to `192.168.10.1` work.
 3. LuCI HTTPS and SSH work on LAN. From each active WAN, connection attempts to ports 22, 80, and 443 fail.
 4. Run every command in `hardware-validation.md`; confirm two adapters, correct USB IDs, `mt76x2u`, distinct PHYs and permanent MACs.
 5. Assign roles, set a unique AP credential, enable AP, and verify a client lease, DNS, and access to LuCI.

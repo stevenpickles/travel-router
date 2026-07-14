@@ -12,7 +12,7 @@ travel-router-ethernet-mode lan
 travel-router-ethernet-mode confirm
 ```
 
-After LAN is restored, connect a laptop directly and renew its DHCP lease. The router is `192.168.50.1`.
+After LAN is restored, connect a laptop directly and renew its DHCP lease. The router is `192.168.10.1`.
 
 ## Serial console
 

@@ -10,7 +10,7 @@ dhcp=${ROOT}/files/etc/config/dhcp
 firewall=${ROOT}/files/etc/config/firewall
 wireless=${ROOT}/files/etc/config/wireless
 
-grep -Fq "option ipaddr '192.168.50.1'" "${network}" || fail 'LAN address is not pinned'
+grep -Fq "option ipaddr '192.168.10.1'" "${network}" || fail 'LAN address is not pinned'
 grep -Fq "list ports 'eth0'" "${network}" || fail 'Ethernet is not LAN by default'
 grep -A3 "config interface 'ethwan'" "${network}" | grep -Fq "option proto 'none'" || fail 'Ethernet WAN must be inactive initially'
 grep -Fq "option start '100'" "${dhcp}" || fail 'DHCP start mismatch'

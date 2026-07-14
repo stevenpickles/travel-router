@@ -8,5 +8,5 @@ uci -q commit travelmate
 /etc/init.d/uhttpd enable >/dev/null 2>&1 || true
 /etc/init.d/dropbear enable >/dev/null 2>&1 || true
 
-logger -t travel-router 'Bootstrap ready on Ethernet LAN 192.168.50.1; set a root password before further configuration'
+logger -t travel-router 'Bootstrap ready on Ethernet LAN 192.168.10.1; set a root password before further configuration'
 exit 0

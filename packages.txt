@@ -1,0 +1,15 @@
+# Remove the Pi profile's basic wpad implementation before installing the full one.
+-wpad-basic-mbedtls
+wpad-mbedtls
+luci-ssl
+travelmate
+luci-app-travelmate
+kmod-mt76x2u
+iw
+iwinfo
+usbutils
+tcpdump
+curl
+ca-bundle
+ethtool
+nano

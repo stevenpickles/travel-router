@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+mode=${MOCK_UCI_MODE:-lan}
+if [[ "${1:-}" == '-q' ]]; then
+  shift
+fi
+
+case "${1:-}:${2:-}" in
+get:travel_router.ethernet.mode) printf '%s\n' "${mode}" ;;
+get:network.br_lan.ports)
+  [[ "${mode}" == lan ]] && printf '%s\n' 'eth0'
+  ;;
+get:network.ethwan.device)
+  [[ "${mode}" == wan ]] && printf '%s\n' 'eth0'
+  ;;
+get:network.ethwan.proto)
+  [[ "${mode}" == wan ]] && printf '%s\n' 'dhcp' || printf '%s\n' 'none'
+  ;;
+*) printf 'mock uci: unsupported invocation: %s\n' "$*" >&2; exit 1 ;;
+esac

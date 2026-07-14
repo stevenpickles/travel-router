@@ -1,0 +1,178 @@
+#!/bin/sh
+set -u
+
+section() {
+	printf '\n===== %s =====\n' "$1"
+}
+
+run_optional() {
+	if command -v "$1" >/dev/null 2>&1; then
+		"$@" 2>&1 || true
+	else
+		printf '%s\n' "$1: command not installed"
+	fi
+}
+
+uci_sections() {
+	type=$1
+	uci -q show wireless 2>/dev/null |
+		sed -n "s/^wireless\.\([^.=]*\)=${type}$/\1/p"
+}
+
+uci_option() {
+	section_name=$1
+	option=$2
+	value=$(uci -q get "wireless.${section_name}.${option}" 2>/dev/null || true)
+	[ -n "${value}" ] || value='(unset)'
+	printf '  %-12s %s\n' "${option}:" "${value}"
+}
+
+credential_metadata() {
+	section_name=$1
+	for option in key password identity anonymous_identity private_key priv_key; do
+		value=$(uci -q get "wireless.${section_name}.${option}" 2>/dev/null || true)
+		if [ -n "${value}" ]; then
+			printf '  %-12s present (length %s; value redacted)\n' "${option}:" "${#value}"
+		fi
+	done
+}
+
+cleanup() {
+	[ -z "${status_file:-}" ] || rm -f "${status_file}"
+}
+
+trap cleanup EXIT
+trap 'cleanup; exit 1' HUP INT TERM
+
+section 'Diagnostic metadata'
+date -u '+UTC time: %Y-%m-%dT%H:%M:%SZ' 2>/dev/null || true
+printf 'hostname: '
+hostname 2>/dev/null || true
+
+section 'OpenWrt board'
+run_optional ubus call system board
+
+section 'USB devices and topology'
+run_optional lsusb
+run_optional lsusb -nn
+run_optional lsusb -t
+
+section 'Loaded wireless and USB modules'
+if command -v lsmod >/dev/null 2>&1; then
+	lsmod 2>&1 | grep -Ei 'mt76|mt7612|mac80211|cfg80211|brcm|usb' || true
+else
+	echo 'lsmod: command not installed'
+fi
+
+section 'PHY identity, MAC, driver, and stable device path'
+for phy_dir in /sys/class/ieee80211/phy*; do
+	[ -d "${phy_dir}" ] || continue
+	phy=$(basename "${phy_dir}")
+	mac='unknown'
+	[ ! -r "${phy_dir}/macaddress" ] || mac=$(cat "${phy_dir}/macaddress")
+	path=$(readlink -f "${phy_dir}/device" 2>/dev/null || echo unknown)
+	driver=$(basename "$(readlink -f "${phy_dir}/device/driver" 2>/dev/null || echo unknown)")
+	printf '%s mac=%s driver=%s path=%s\n' "${phy}" "${mac}" "${driver}" "${path}"
+done
+
+section 'Wireless interfaces (SSID values redacted)'
+if command -v iw >/dev/null 2>&1; then
+	iw dev 2>&1 | sed -E 's/^([[:space:]]*)ssid .*/\1ssid [REDACTED]/' || true
+else
+	echo 'iw: command not installed'
+fi
+
+section 'Wireless PHY capabilities'
+run_optional iw phy
+
+section 'Safe wireless UCI device summary'
+if command -v uci >/dev/null 2>&1; then
+	device_sections=$(uci_sections wifi-device)
+	for device in ${device_sections}; do
+		printf '[%s]\n' "${device}"
+		for option in type path phy macaddr radio band channel htmode country disabled; do
+			uci_option "${device}" "${option}"
+		done
+	done
+else
+	echo 'uci: command not installed'
+	device_sections=''
+fi
+
+section 'Safe wireless UCI interface summary'
+if command -v uci >/dev/null 2>&1; then
+	for interface in $(uci_sections wifi-iface); do
+		printf '[%s]\n' "${interface}"
+		for option in device network mode disabled encryption; do
+			uci_option "${interface}" "${option}"
+		done
+		ssid=$(uci -q get "wireless.${interface}.ssid" 2>/dev/null || true)
+		if [ -n "${ssid}" ]; then
+			printf '  %-12s configured (length %s; value redacted)\n' 'ssid:' "${#ssid}"
+		else
+			printf '  %-12s %s\n' 'ssid:' '(unset)'
+		fi
+		credential_metadata "${interface}"
+	done
+fi
+
+section 'Safe OpenWrt wireless runtime summary'
+if command -v ubus >/dev/null 2>&1 && command -v jsonfilter >/dev/null 2>&1; then
+	umask 077
+	status_file=$(mktemp /tmp/travel-router-wireless-status.XXXXXX)
+	if ubus call network.wireless status >"${status_file}" 2>/dev/null; then
+		for device in ${device_sections}; do
+			printf '[%s]\n' "${device}"
+			for field in up pending autostart disabled retry_setup_failed; do
+				value=$(jsonfilter -i "${status_file}" -e "@.${device}.${field}" 2>/dev/null || true)
+				[ -n "${value}" ] || value='(unset)'
+				printf '  %-20s %s\n' "${field}:" "${value}"
+			done
+			sections=$(jsonfilter -i "${status_file}" -e "@.${device}.interfaces[*].section" 2>/dev/null || true)
+			[ -n "${sections}" ] || sections='(none)'
+			printf '  %-20s %s\n' 'runtime interfaces:' "${sections}"
+		done
+	else
+		echo 'network.wireless status call failed'
+	fi
+	cleanup
+	status_file=''
+else
+	echo 'ubus or jsonfilter: command not installed'
+fi
+
+section 'Relevant processes'
+if command -v ps >/dev/null 2>&1; then
+	# shellcheck disable=SC2009
+	ps w 2>&1 | grep -E '[h]ostapd|[w]pa_supplicant' || true
+fi
+
+section 'Recent wireless and USB kernel messages'
+if command -v dmesg >/dev/null 2>&1; then
+	dmesg 2>&1 | grep -Ei 'usb|mt76|mt7612|wlan|ieee80211|firmware|under.?voltage|throttl' | tail -n 250 || true
+fi
+
+section 'Recent netifd, hostapd, supplicant, and wireless logs'
+if command -v logread >/dev/null 2>&1; then
+	logread 2>&1 |
+		grep -Ei 'netifd|hostapd|wpa_supplicant|wireless|mt76|phy[0-9]|radio[0-9]|usb_ap|usb_wwan' |
+		tail -n 300 |
+		sed -E 's/((key|password|passphrase|psk|sae_password)[=:][[:space:]]*)[^ ,]+/\1[REDACTED]/g' || true
+fi
+
+section 'Installed wireless packages'
+if command -v apk >/dev/null 2>&1; then
+	apk list --installed 2>&1 | grep -Ei '(^|-)wpad|hostapd|mt76|wireless|travelmate|iwinfo|^iw-' || true
+elif command -v opkg >/dev/null 2>&1; then
+	opkg list-installed 2>&1 | grep -Ei '(^|-)wpad|hostapd|mt76|wireless|travelmate|iwinfo|^iw ' || true
+else
+	echo 'apk/opkg: package manager not found'
+fi
+
+cat <<'EOF'
+
+Credential values and SSID values were intentionally omitted. Review this file
+before sharing it in case an upstream network name appears in driver or service
+logs. Do not replace this collector with raw `uci show wireless` or raw
+`ubus call network.wireless status`; both may print configured Wi-Fi keys.
+EOF

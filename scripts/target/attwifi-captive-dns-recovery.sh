@@ -39,12 +39,20 @@ status_value() {
 lookup() {
 	name=$1
 	server=$2
-	printf '\n-- %s via %s --\n' "${name}" "${server}"
+	lookup_file=$(mktemp /tmp/attwifi-nslookup.XXXXXX) || return 1
+	printf '\\n-- %s via %s --\\n' "${name}" "${server}"
 	if command -v timeout >/dev/null 2>&1; then
-		timeout 8 nslookup "${name}" "${server}"
+		timeout 8 nslookup "${name}" "${server}" >"${lookup_file}" 2>&1 || true
 	else
-		nslookup "${name}" "${server}"
+		nslookup "${name}" "${server}" >"${lookup_file}" 2>&1 || true
 	fi
+	cat "${lookup_file}"
+	if grep -q '^Name:' "${lookup_file}"; then
+		rm -f "${lookup_file}"
+		return 0
+	fi
+	rm -f "${lookup_file}"
+	return 1
 }
 
 append_server() {
@@ -110,7 +118,7 @@ remove_exceptions() {
 		uci -q del_list "dhcp.@dnsmasq[0].rebind_domain=${domain}" || true
 	done
 	uci commit dhcp || die 'cannot commit dhcp configuration'
-	/etc/init.d/dnsmasq reload || die 'dnsmasq reload failed'
+	/etc/init.d/dnsmasq restart || die 'dnsmasq restart failed'
 	printf '%s\n' 'AT&T captive-portal rebind exceptions removed.'
 }
 
@@ -162,7 +170,7 @@ fi
 section 'Install narrow portal exceptions'
 add_exceptions
 uci show 'dhcp.@dnsmasq[0]' 2>/dev/null | grep 'rebind_domain' || true
-/etc/init.d/dnsmasq reload || die 'dnsmasq reload failed'
+/etc/init.d/dnsmasq restart || die 'dnsmasq restart failed'
 
 section 'Local dnsmasq portal lookup'
 local_ok=1
@@ -196,7 +204,7 @@ if [ "${local_ok}" -ne 0 ]; then
 		printf 'wwan up after renewal: %s\n' "$(status_value '@.up')"
 		printf 'IPv4 after renewal: %s\n' "$(status_value '@["ipv4-address"][0].address')"
 		printf 'DNS after renewal: %s\n' "$(status_value '@["dns-server"][*]')"
-		/etc/init.d/dnsmasq reload || true
+		/etc/init.d/dnsmasq restart || true
 	fi
 
 	section 'Post-recovery local lookups'

@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+[[ ${1:-} == 'dev' ]] || exit 1
+if [[ -s ${MOCK_AP_STATE_FILE:?} ]]; then
+  cat <<'EOF'
+phy#4
+	Interface phy4-ap0
+		type AP
+phy#3
+	Interface phy3-sta0
+		type managed
+EOF
+else
+  cat <<'EOF'
+phy#3
+	Interface phy3-sta0
+		type managed
+EOF
+fi

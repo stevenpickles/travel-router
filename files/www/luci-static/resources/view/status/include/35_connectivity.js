@@ -23,9 +23,12 @@ function reasonLabel(reason) {
 		interface_unavailable: _('Interface unavailable'),
 		no_device: _('No layer-3 device'),
 		no_dns_servers: _('No DNS servers'),
+		no_dns_servers_ip_reachable: _('No DNS servers; fixed IPs respond'),
 		dns_failed: _('DNS lookup failed'),
+		dns_failed_ip_reachable: _('DNS failed; fixed IPs respond'),
 		web_timeout: _('Web probe timed out'),
 		web_failed: _('Web probe failed'),
+		web_failed_ip_reachable: _('Hostname checks failed; fixed IPs respond'),
 		captive_portal: _('Captive portal detected'),
 		unexpected_http_status: _('Unexpected web response'),
 		all_upstreams_failed: _('All upstream probes failed'),
@@ -40,9 +43,12 @@ function reasonAdvice(reason) {
 		interface_unavailable: _('Check that the configured network interface exists and is enabled.'),
 		no_device: _('Check whether netifd assigned a layer-3 device to the uplink.'),
 		no_dns_servers: _('Check whether the upstream supplied usable DNS servers.'),
+		no_dns_servers_ip_reachable: _('IP connectivity works; configure usable DNS servers for this uplink.'),
 		dns_failed: _('Check upstream DNS reachability or try another DNS resolver.'),
+		dns_failed_ip_reachable: _('IP connectivity works; check upstream DNS reachability or try another resolver.'),
 		web_timeout: _('Check upstream signal, congestion, and gateway reachability.'),
 		web_failed: _('Check the upstream route and configured connectivity probe.'),
+		web_failed_ip_reachable: _('IP connectivity works; check DNS, HTTP interception, or blocked probe hostnames.'),
 		captive_portal: _('Open the upstream login page and complete captive-portal authentication.'),
 		unexpected_http_status: _('Check whether the probe is intercepted or its expected response changed.'),
 		all_upstreams_failed: _('Check both uplinks; neither currently passes DNS and web verification.'),
@@ -76,6 +82,18 @@ function probeAge(data) {
 function probeIsStale(data) {
 	var age = probeAge(data);
 	return !!data.probe_stale || (age != null && age > Number(data.probe_stale_after_seconds || 0));
+}
+
+function probeEvidenceText(stats, policy) {
+	var evidence = stats.probe_evidence || {};
+	policy = policy || {};
+	return _('Hostname checks: %d/%d (need %d); fixed IPs: %d/%d (need %d)').format(
+		Number(evidence.web_successes) || 0,
+		Number(evidence.web_total) || Number(policy.web_total) || 0,
+		Number(policy.web_success_threshold) || 0,
+		Number(evidence.ip_successes) || 0,
+		Number(evidence.ip_total) || Number(policy.ip_total) || 0,
+		Number(policy.ip_success_threshold) || 0);
 }
 
 function summaryCard(title, value, detail) {
@@ -338,6 +356,8 @@ return baseclass.extend({
 			ethwan: _('Ethernet (ethwan)')
 		};
 		var overall = data.scopes.overall || {};
+		var probePolicy = data.probe_policy || {};
+		var overallEvidence = overall.probe_evidence || {};
 		var routing = data.routing || {};
 		var stale = probeIsStale(data);
 		var age = probeAge(data);
@@ -351,9 +371,13 @@ return baseclass.extend({
 			internetNow = statusLabel(_('Stale'), 'notice');
 			internetDetail = _('Last result was %s ago').format(formatDuration(age));
 		}
+		else if (!overall.internet_up && overallEvidence.ip_reachable) {
+			internetNow = statusLabel(_('Degraded'), 'notice', reasonLabel(overall.failure_reason));
+			internetDetail = _('%s · %s').format(reasonLabel(overall.failure_reason), probeEvidenceText(overall, probePolicy));
+		}
 		else {
 			internetNow = stateLabel(overall.internet_up, _('Online'), _('Offline'), reasonLabel(overall.failure_reason));
-			internetDetail = reasonLabel(overall.failure_reason);
+			internetDetail = _('%s · %s').format(reasonLabel(overall.failure_reason), probeEvidenceText(overall, probePolicy));
 		}
 		var currentInternet = stale || !overall.internet_up ? '—' : formatDuration(overall.current_internet_seconds);
 		var currentInternetDetail = stale
@@ -418,6 +442,7 @@ return baseclass.extend({
 
 		[ 'wwan', 'ethwan' ].forEach(function(scope) {
 			var stats = data.scopes[scope] || {};
+			var evidence = stats.probe_evidence || {};
 			var transition = stats.link_up ? stats.last_reconnect_at : stats.last_disconnect_at;
 			var transitionTitle = transition
 				? (stats.link_up ? _('Last reconnected: %s') : _('Last disconnected: %s')).format(formatDate(transition))
@@ -453,10 +478,14 @@ return baseclass.extend({
 						' ',
 						stale
 							? statusLabel(_('Stale'), 'notice')
-							: stateLabel(stats.internet_up, _('Online'), _('Offline'), reasonLabel(stats.failure_reason))
+							: (!stats.internet_up && evidence.ip_reachable
+								? statusLabel(_('Degraded'), 'notice', reasonLabel(stats.failure_reason))
+								: stateLabel(stats.internet_up, _('Online'), _('Offline'), reasonLabel(stats.failure_reason)))
 					])
 				]),
-				E('div', { 'class': 'cbi-section-descr', 'style': 'margin:-.45em 0 .8em' }, [ stale ? _('Internet result needs refresh') : reasonLabel(stats.failure_reason) ]),
+				E('div', { 'class': 'cbi-section-descr', 'style': 'margin:-.45em 0 .8em' }, [ stale
+					? _('Internet result needs refresh')
+					: _('%s · %s').format(reasonLabel(stats.failure_reason), probeEvidenceText(stats, probePolicy)) ]),
 				E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:1em' }, [
 					detailMetric(_('Current connection'), currentLink, currentInternet),
 					detailMetric(_('Total connected · since reset'), formatDuration(stats.link_up_seconds), totalConnectionDetail),

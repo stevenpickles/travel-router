@@ -1,13 +1,30 @@
 #!/bin/sh
 
-uci -q set travelmate.global.trm_enabled='0'
-uci -q set travelmate.global.trm_iface='wwan'
-uci -q commit travelmate
+INITD_DIR=${TR_BOOTSTRAP_INITD_DIR:-/etc/init.d}
 
-/etc/init.d/travelmate disable >/dev/null 2>&1 || true
-/etc/init.d/travel-router-connectivity enable >/dev/null 2>&1 || true
-/etc/init.d/uhttpd enable >/dev/null 2>&1 || true
-/etc/init.d/dropbear enable >/dev/null 2>&1 || true
+travelmate_changed=0
+travelmate_enabled=$(uci -q get travelmate.global.trm_enabled 2>/dev/null || true)
+travelmate_iface=$(uci -q get travelmate.global.trm_iface 2>/dev/null || true)
+
+if [ -z "${travelmate_enabled}" ]; then
+	uci -q set travelmate.global.trm_enabled='0'
+	travelmate_enabled=0
+	travelmate_changed=1
+fi
+if [ -z "${travelmate_iface}" ]; then
+	uci -q set travelmate.global.trm_iface='wwan'
+	travelmate_changed=1
+fi
+[ "${travelmate_changed}" -eq 0 ] || uci -q commit travelmate
+
+if [ "${travelmate_enabled}" = 1 ]; then
+	"${INITD_DIR}/travelmate" enable >/dev/null 2>&1 || true
+else
+	"${INITD_DIR}/travelmate" disable >/dev/null 2>&1 || true
+fi
+"${INITD_DIR}/travel-router-connectivity" enable >/dev/null 2>&1 || true
+"${INITD_DIR}/uhttpd" enable >/dev/null 2>&1 || true
+"${INITD_DIR}/dropbear" enable >/dev/null 2>&1 || true
 
 logger -t travel-router 'Bootstrap ready on Ethernet LAN 192.168.10.1; set a root password before further configuration'
 exit 0

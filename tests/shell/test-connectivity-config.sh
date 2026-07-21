@@ -20,7 +20,7 @@ grep -A10 "config connectivity 'connectivity'" "${config}" | grep -Fq "option in
 grep -A10 "config connectivity 'connectivity'" "${config}" | grep -Fq "option checkpoint_interval '3600'" || fail 'hourly persistence checkpoint is missing'
 grep -A10 "config connectivity 'connectivity'" "${config}" | grep -Fq "list interface 'wwan'" || fail 'wwan is not monitored'
 grep -A10 "config connectivity 'connectivity'" "${config}" | grep -Fq "list interface 'ethwan'" || fail 'ethwan is not monitored'
-grep -Fq '/etc/init.d/travel-router-connectivity enable' "${bootstrap}" || fail 'connectivity service is not enabled at first boot'
+grep -Fq 'travel-router-connectivity" enable' "${bootstrap}" || fail 'connectivity service is not enabled at first boot'
 grep -Fq 'procd_set_param respawn' "${service}" || fail 'connectivity service is not supervised'
 grep -Fq '/etc/travel-router/connectivity.state' "${keep}" || fail 'statistics are not preserved through sysupgrade'
 grep -Fq '/etc/travel-router/connectivity.history' "${keep}" || fail 'outage history is not preserved through sysupgrade'

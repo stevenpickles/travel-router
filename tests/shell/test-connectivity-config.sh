@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
+# shellcheck source=assert.sh
+source "${ROOT}/tests/shell/assert.sh"
+
+config=${ROOT}/files/etc/config/travel_router
+bootstrap=${ROOT}/files/etc/uci-defaults/90-travel-router
+service=${ROOT}/files/etc/init.d/travel-router-connectivity
+hotplug=${ROOT}/files/etc/hotplug.d/iface/90-travel-router-connectivity
+keep=${ROOT}/files/lib/upgrade/keep.d/travel-router-connectivity
+view=${ROOT}/files/www/luci-static/resources/view/status/include/35_connectivity.js
+acl=${ROOT}/files/usr/share/rpcd/acl.d/travel-router-connectivity.json
+
+for required in "${service}" "${hotplug}" "${keep}" "${view}" "${acl}"; do
+	[[ -s "${required}" ]] || fail "connectivity integration file is missing: ${required}"
+done
+grep -A10 "config connectivity 'connectivity'" "${config}" | grep -Fq "option interval '60'" || fail '60-second probe interval is missing'
+grep -A10 "config connectivity 'connectivity'" "${config}" | grep -Fq "option checkpoint_interval '3600'" || fail 'hourly persistence checkpoint is missing'
+grep -A10 "config connectivity 'connectivity'" "${config}" | grep -Fq "list interface 'wwan'" || fail 'wwan is not monitored'
+grep -A10 "config connectivity 'connectivity'" "${config}" | grep -Fq "list interface 'ethwan'" || fail 'ethwan is not monitored'
+grep -Fq '/etc/init.d/travel-router-connectivity enable' "${bootstrap}" || fail 'connectivity service is not enabled at first boot'
+grep -Fq 'procd_set_param respawn' "${service}" || fail 'connectivity service is not supervised'
+grep -Fq '/etc/travel-router/connectivity.state' "${keep}" || fail 'statistics are not preserved through sysupgrade'
+grep -Fq "'require baseclass'" "${view}" || fail 'LuCI overview include is malformed'
+grep -Fq "fs.exec('/usr/sbin/travel-router-connectivity', [ 'status' ])" "${view}" || fail 'LuCI status command is missing'
+grep -Fq "fs.exec('/usr/sbin/travel-router-connectivity', [ 'reset' ])" "${view}" || fail 'LuCI reset command is missing'
+grep -Fq '"/usr/sbin/travel-router-connectivity status": [ "exec" ]' "${acl}" || fail 'status ACL is missing'
+grep -Fq '"/usr/sbin/travel-router-connectivity reset": [ "exec" ]' "${acl}" || fail 'reset ACL is missing'
+if grep -Fq '"/usr/sbin/travel-router-connectivity *"' "${acl}"; then
+	fail 'connectivity ACL grants wildcard command execution'
+fi
+
+printf '%s\n' 'PASS: connectivity service, LuCI dashboard, ACL, and persistence configuration'

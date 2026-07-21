@@ -422,7 +422,7 @@ return baseclass.extend({
 			var transitionTitle = transition
 				? (stats.link_up ? _('Last reconnected: %s') : _('Last disconnected: %s')).format(formatDate(transition))
 				: _('No recorded link transition');
-			var current = stale
+			var currentInternet = stale
 				? _('Probe result is stale')
 				: (stats.internet_up
 					? _('Online for %s').format(formatDuration(stats.current_internet_seconds))
@@ -435,6 +435,14 @@ return baseclass.extend({
 			var lastOutage = stats.last_outage_seconds
 				? _('Last outage: %s').format(formatDuration(stats.last_outage_seconds))
 				: _('No completed outage recorded');
+			var currentLink = stats.link_up
+				? formatDuration(stats.current_link_seconds)
+				: _('Disconnected');
+			var totalConnectionDetail = _('%s verified-internet availability since reset').format(
+				formatPercentage(stats.internet_percent));
+			var eventDetail = transition
+				? _('Last transition: %s; %s').format(formatDate(transition), lastOutage)
+				: lastOutage;
 			uplinkCards.push(E('div', {
 				'style': 'border:1px solid var(--border-color-medium, #ccc);border-radius:.35em;padding:.9em 1em;min-width:0'
 			}, [
@@ -450,12 +458,10 @@ return baseclass.extend({
 				]),
 				E('div', { 'class': 'cbi-section-descr', 'style': 'margin:-.45em 0 .8em' }, [ stale ? _('Internet result needs refresh') : reasonLabel(stats.failure_reason) ]),
 				E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:1em' }, [
-					detailMetric(_('Current'), current, stats.link_up
-						? _('Link connected for %s').format(formatDuration(stats.current_link_seconds))
-						: _('Link is disconnected')),
-					detailMetric(_('Last 24 hours · availability while linked'), formatPercentage(stats.internet_24h_percent), windowDetail),
-					detailMetric(_('Since reset · availability while linked'), formatPercentage(stats.internet_percent), _('%s total link time').format(formatDuration(stats.link_up_seconds))),
-					detailMetric(_('Link history'), _('%d disconnects / %d reconnects').format(stats.disconnects || 0, stats.reconnects || 0), lastOutage)
+					detailMetric(_('Current connection'), currentLink, currentInternet),
+					detailMetric(_('Total connected · since reset'), formatDuration(stats.link_up_seconds), totalConnectionDetail),
+					detailMetric(_('Internet availability · last 24 hours'), formatPercentage(stats.internet_24h_percent), windowDetail),
+					detailMetric(_('Disconnects / reconnects · since reset'), _('%d / %d').format(stats.disconnects || 0, stats.reconnects || 0), eventDetail)
 				])
 			]));
 		});

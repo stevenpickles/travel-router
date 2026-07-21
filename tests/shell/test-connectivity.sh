@@ -22,9 +22,10 @@ case "${3:-}" in
 travel_router.connectivity.interval) echo 10 ;;
 travel_router.connectivity.timeout) echo 1 ;;
 travel_router.connectivity.checkpoint_interval) echo 300 ;;
-travel_router.connectivity.dns_name) echo connectivitycheck.gstatic.com ;;
-travel_router.connectivity.probe_url) echo http://connectivitycheck.gstatic.com/generate_204 ;;
-travel_router.connectivity.expected_status) echo 204 ;;
+travel_router.connectivity.web_success_threshold) echo 2 ;;
+travel_router.connectivity.ip_success_threshold) echo 2 ;;
+travel_router.connectivity.web_probe) echo '204|-|http://connectivitycheck.gstatic.com/generate_204 200|Microsoft~Connect~Test|http://www.msftconnecttest.com/connecttest.txt 200|success|http://detectportal.firefox.com/success.txt' ;;
+travel_router.connectivity.ip_probe) echo '1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4' ;;
 travel_router.connectivity.interface) echo 'wwan ethwan' ;;
 esac
 EOF
@@ -65,9 +66,34 @@ EOF
 
 cat >"${mock_bin}/curl" <<'EOF'
 #!/bin/sh
+output=/dev/null
+url=''
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+	--output) output=$2; shift 2 ;;
+	http://*|https://*) url=$1; shift ;;
+	*) shift ;;
+	esac
+done
+: >"${output}"
+[ ! -f "${MOCK_STATE_DIR}/dns_fail" ] || exit 6
 [ ! -f "${MOCK_STATE_DIR}/web_fail" ] || exit 1
-[ ! -f "${MOCK_STATE_DIR}/captive_portal" ] || { printf '200'; exit 0; }
-printf '204'
+if [ -f "${MOCK_STATE_DIR}/captive_portal" ]; then
+	printf 'Sign in' >"${output}"
+	printf '200'
+	exit 0
+fi
+case "${url}" in
+*connectivitycheck.gstatic.com*) printf '204' ;;
+*msftconnecttest.com*) printf 'Microsoft Connect Test' >"${output}"; printf '200' ;;
+*detectportal.firefox.com*) printf 'success' >"${output}"; printf '200' ;;
+*) exit 1 ;;
+esac
+EOF
+
+cat >"${mock_bin}/ping" <<'EOF'
+#!/bin/sh
+[ ! -f "${MOCK_STATE_DIR}/ip_fail" ]
 EOF
 
 cat >"${mock_bin}/logger" <<'EOF'
@@ -116,6 +142,7 @@ assert_contains "${status}" '"running":true' 'monitor status'
 assert_contains "${status}" '"observed_seconds":40' 'router-on denominator'
 assert_contains "${status}" '"probe_age_seconds":0,"probe_stale_after_seconds":21,"probe_stale":false,"rolling_window_seconds":86400' 'probe freshness contract'
 assert_contains "${status}" '"coverage_24h_seconds":40,"coverage_24h_percent":0.04,"coverage_sufficient":false' 'partial observation coverage'
+assert_contains "${status}" '"probe_policy":{"web_success_threshold":2,"web_total":3,"ip_success_threshold":2,"ip_total":4}' 'probe quorum policy'
 assert_contains "${status}" '"routing":{"active_uplink":"wwan","active_device":"wwan0","active_internet_up":true,"backup_uplink":"ethwan","backup_internet_up":false,"online_uplinks":1,"redundancy_verified":false,"changes_since_reset":0,"last_changed_at":0},"route_changes":[]' 'active route without verified backup'
 assert_contains "${status}" '"overall":{"link_up":1,"internet_up":1,"failure_reason":"none","link_up_seconds":20,"current_link_seconds":10,"current_internet_seconds":10,"disconnects":1,"reconnects":1,"last_disconnect_at":1700000020,"last_reconnect_at":1700000030' 'overall transition and current-session metrics'
 assert_contains "${status}" '"internet_up_seconds":20,"internet_percent":50.00,"percentage_basis":"router_time"' 'overall router-time availability'
@@ -126,6 +153,7 @@ assert_contains "${status}" '"observed_24h_seconds":20,"internet_24h_seconds":20
 assert_contains "${status}" '"ethwan":{"link_up":0,"internet_up":0,"failure_reason":"link_down","link_up_seconds":0,"current_link_seconds":0,"current_internet_seconds":0' 'inactive Ethernet state'
 assert_contains "${status}" '"internet_percent":null,"percentage_basis":"link_time"' 'never-linked Ethernet percentage'
 assert_contains "${status}" '"internet_24h_percent":null,"outages_24h":0' 'never-linked Ethernet rolling percentage'
+assert_contains "${status}" '"probe_evidence":{"web_successes":3,"web_total":3,"web_verified":true,"ip_successes":4,"ip_total":4,"ip_reachable":true}' 'multi-target probe evidence'
 assert_contains "${status}" '"outages":[{"scope":"overall","service_impact":true,"started_at":1700000020,"ended_at":1700000030,"duration_seconds":10,"reason":"link_down"},{"scope":"wwan","service_impact":false,"started_at":1700000020,"ended_at":1700000030,"duration_seconds":10,"reason":"link_down"}]' 'outage service-impact classification'
 assert_contains "${status}" '"timeline":[{"started_at":1699999200,"observed_seconds":40,"internet_seconds":20,"outages":1,"wwan":{"link_seconds":20,"internet_seconds":20,"outages":1},"ethwan":{"link_seconds":0,"internet_seconds":0,"outages":0}}]' 'rolling timeline contract'
 
@@ -195,7 +223,8 @@ TR_CONNECTIVITY_MAX_LOOPS=1 \
 	"${utility}" run
 dns_status=$(TR_CONNECTIVITY_RUNTIME_DIR="${dns_runtime}" "${utility}" status)
 assert_contains "${dns_status}" '"wwan":{"link_up":1,"internet_up":0' 'DNS failure must fail internet verification'
-assert_contains "${dns_status}" '"failure_reason":"dns_failed"' 'DNS failure reason'
+assert_contains "${dns_status}" '"failure_reason":"dns_failed_ip_reachable"' 'DNS failure with independent IP reachability'
+assert_contains "${dns_status}" '"web_successes":0,"web_total":3,"web_verified":false,"ip_successes":4,"ip_total":4,"ip_reachable":true' 'DNS-independent reachability evidence'
 rm -f "${tmp_dir}/dns_fail"
 
 web_runtime=${tmp_dir}/web-failure-run
@@ -214,8 +243,22 @@ TR_CONNECTIVITY_MAX_LOOPS=1 \
 	"${utility}" run
 web_status=$(TR_CONNECTIVITY_RUNTIME_DIR="${web_runtime}" "${utility}" status)
 assert_contains "${web_status}" '"wwan":{"link_up":1,"internet_up":0' 'web failure must fail internet verification'
-assert_contains "${web_status}" '"failure_reason":"web_failed"' 'web failure reason'
+assert_contains "${web_status}" '"failure_reason":"web_failed_ip_reachable"' 'web failure with independent IP reachability'
 rm -f "${tmp_dir}/web_fail"
+
+unreachable_runtime=${tmp_dir}/unreachable-run
+unreachable_state=${tmp_dir}/unreachable-state/connectivity.state
+mkdir -p "${unreachable_runtime}"
+printf '10.00 0.00\n' >"${tmp_dir}/uptime"
+printf '0\n' >"${tmp_dir}/phase"
+touch "${tmp_dir}/dns_fail" "${tmp_dir}/ip_fail"
+PATH="${mock_bin}:${PATH}" MOCK_STATE_DIR="${tmp_dir}" TR_CONNECTIVITY_RUNTIME_DIR="${unreachable_runtime}" \
+TR_CONNECTIVITY_STATE_FILE="${unreachable_state}" TR_CONNECTIVITY_BOOT_ID_FILE="${tmp_dir}/boot_id" \
+TR_CONNECTIVITY_UPTIME_FILE="${tmp_dir}/uptime" TR_CONNECTIVITY_MAX_LOOPS=1 "${utility}" run
+unreachable_status=$(TR_CONNECTIVITY_RUNTIME_DIR="${unreachable_runtime}" "${utility}" status)
+assert_contains "${unreachable_status}" '"failure_reason":"dns_failed"' 'DNS failure without IP reachability'
+assert_contains "${unreachable_status}" '"ip_successes":0,"ip_total":4,"ip_reachable":false' 'failed fixed-IP evidence'
+rm -f "${tmp_dir}/dns_fail" "${tmp_dir}/ip_fail"
 
 captive_runtime=${tmp_dir}/captive-run
 captive_state=${tmp_dir}/captive-state/connectivity.state

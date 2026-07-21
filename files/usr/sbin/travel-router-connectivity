@@ -25,6 +25,10 @@ WINDOW_SECONDS=86400
 WINDOW_BUCKET_SECONDS=900
 WINDOW_BUCKET_LIMIT=96
 MIN_COVERAGE_SECONDS=3600
+DEFAULT_WEB_PROBES='204|-|http://connectivitycheck.gstatic.com/generate_204 200|Microsoft~Connect~Test|http://www.msftconnecttest.com/connecttest.txt 200|success|http://detectportal.firefox.com/success.txt'
+DEFAULT_IP_PROBES='1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4'
+MAX_WEB_PROBES=5
+MAX_IP_PROBES=8
 
 usage() {
 	cat <<'EOF'
@@ -110,6 +114,10 @@ initialize_state() {
 		set_value "${scope}_last_reconnect_at" 0
 		set_value "${scope}_last_outage_seconds" 0
 		set_value "${scope}_failure_reason" not_checked
+		set_value "${scope}_web_successes" 0
+		set_value "${scope}_web_total" 0
+		set_value "${scope}_ip_successes" 0
+		set_value "${scope}_ip_total" 0
 	done
 }
 
@@ -410,9 +418,10 @@ write_status() {
 	coverage_percent=$(percentage "${coverage_seconds}" "${WINDOW_SECONDS}")
 	if [ "${coverage_seconds}" -ge "${MIN_COVERAGE_SECONDS}" ]; then coverage_sufficient=true; else coverage_sufficient=false; fi
 	{
-		printf '{"running":true,"generated_at":%s,"period_started_at":%s,"observed_seconds":%s,"last_probe_at":%s,"probe_age_seconds":%s,"probe_stale_after_seconds":%s,"probe_stale":%s,"rolling_window_seconds":%s,"coverage_24h_seconds":%s,"coverage_24h_percent":%s,"coverage_sufficient":%s,"routing":{"active_uplink":"%s","active_device":"%s","active_internet_up":%s,"backup_uplink":"%s","backup_internet_up":%s,"online_uplinks":%s,"redundancy_verified":%s,"changes_since_reset":%s,"last_changed_at":%s},"route_changes":[' \
+		printf '{"running":true,"generated_at":%s,"period_started_at":%s,"observed_seconds":%s,"last_probe_at":%s,"probe_age_seconds":%s,"probe_stale_after_seconds":%s,"probe_stale":%s,"rolling_window_seconds":%s,"coverage_24h_seconds":%s,"coverage_24h_percent":%s,"coverage_sufficient":%s,"probe_policy":{"web_success_threshold":%s,"web_total":%s,"ip_success_threshold":%s,"ip_total":%s},"routing":{"active_uplink":"%s","active_device":"%s","active_internet_up":%s,"backup_uplink":"%s","backup_internet_up":%s,"online_uplinks":%s,"redundancy_verified":%s,"changes_since_reset":%s,"last_changed_at":%s},"route_changes":[' \
 			"${generated_at}" "${period_started_at}" "${observed_seconds}" "${last_probe_at}" "${probe_age}" "${probe_stale_after}" "${probe_stale}" "${WINDOW_SECONDS}" \
-			"${coverage_seconds}" "${coverage_percent}" "${coverage_sufficient}" "${active_uplink}" "${active_device}" "${active_internet}" "${backup_uplink}" "${backup_internet}" "${online_uplinks}" "${redundancy_verified}" "${route_changes}" "${last_route_change_at}"
+			"${coverage_seconds}" "${coverage_percent}" "${coverage_sufficient}" "${web_success_threshold}" "${web_probe_count}" "${ip_success_threshold}" "${ip_probe_count}" \
+			"${active_uplink}" "${active_device}" "${active_internet}" "${backup_uplink}" "${backup_internet}" "${online_uplinks}" "${redundancy_verified}" "${route_changes}" "${last_route_change_at}"
 		write_route_changes_json
 		printf '],"scopes":{'
 		separator=''
@@ -447,9 +456,18 @@ write_status() {
 			window_denominator=$(get_value "${scope}_window_denominator")
 			window_online=$(get_value "${scope}_window_online")
 			window_outages=$(get_value "${scope}_window_outages")
+			web_successes=$(get_value "${scope}_web_successes")
+			web_total=$(get_value "${scope}_web_total")
+			ip_successes=$(get_value "${scope}_ip_successes")
+			ip_total=$(get_value "${scope}_ip_total")
+			web_verified=false
+			ip_reachable=false
+			[ "${web_successes}" -lt "${web_success_threshold}" ] || web_verified=true
+			[ "${ip_successes}" -lt "${ip_success_threshold}" ] || ip_reachable=true
 			if [ "${window_denominator}" -eq 0 ]; then window_percent=null; else window_percent=$(percentage "${window_online}" "${window_denominator}"); fi
-			printf '%s"%s":{"link_up":%s,"internet_up":%s,"failure_reason":"%s","link_up_seconds":%s,"current_link_seconds":%s,"current_internet_seconds":%s,"disconnects":%s,"reconnects":%s,"last_disconnect_at":%s,"last_reconnect_at":%s,"internet_up_seconds":%s,"internet_percent":%s,"percentage_basis":"%s","observed_24h_seconds":%s,"internet_24h_seconds":%s,"internet_24h_percent":%s,"outages_24h":%s,"current_outage_seconds":%s,"last_outage_seconds":%s}' \
-				"${separator}" "${scope}" "${link}" "${internet}" "${failure_reason}" "${up_seconds}" "${current_link_seconds}" "${current_internet_seconds}" "${disconnects}" "${reconnects}" "${last_disconnect_at}" "${last_reconnect_at}" "${internet_seconds}" "${percent}" "${basis}" "${window_denominator}" "${window_online}" "${window_percent}" "${window_outages}" "${current_outage_seconds}" "${last_outage_seconds}"
+			printf '%s"%s":{"link_up":%s,"internet_up":%s,"failure_reason":"%s","link_up_seconds":%s,"current_link_seconds":%s,"current_internet_seconds":%s,"disconnects":%s,"reconnects":%s,"last_disconnect_at":%s,"last_reconnect_at":%s,"internet_up_seconds":%s,"internet_percent":%s,"percentage_basis":"%s","observed_24h_seconds":%s,"internet_24h_seconds":%s,"internet_24h_percent":%s,"outages_24h":%s,"current_outage_seconds":%s,"last_outage_seconds":%s,"probe_evidence":{"web_successes":%s,"web_total":%s,"web_verified":%s,"ip_successes":%s,"ip_total":%s,"ip_reachable":%s}}' \
+				"${separator}" "${scope}" "${link}" "${internet}" "${failure_reason}" "${up_seconds}" "${current_link_seconds}" "${current_internet_seconds}" "${disconnects}" "${reconnects}" "${last_disconnect_at}" "${last_reconnect_at}" "${internet_seconds}" "${percent}" "${basis}" "${window_denominator}" "${window_online}" "${window_percent}" "${window_outages}" "${current_outage_seconds}" "${last_outage_seconds}" \
+				"${web_successes}" "${web_total}" "${web_verified}" "${ip_successes}" "${ip_total}" "${ip_reachable}"
 			separator=','
 		done
 		printf '},"outages":['
@@ -476,13 +494,45 @@ valid_range() {
 	is_uint "$1" && [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]
 }
 
+valid_ipv4() {
+	address=$1
+	case "${address}" in ''|*[!0-9.]*) return 1 ;; esac
+	remainder=${address}
+	parts=0
+	while [ "${parts}" -lt 3 ]; do
+		octet=${remainder%%.*}
+		[ "${octet}" != "${remainder}" ] || return 1
+		is_uint "${octet}" && [ "${octet}" -le 255 ] || return 1
+		remainder=${remainder#*.}
+		parts=$((parts + 1))
+	done
+	case "${remainder}" in *.*) return 1 ;; esac
+	is_uint "${remainder}" && [ "${remainder}" -le 255 ]
+}
+
+valid_web_probe() {
+	probe=$1
+	expected=${probe%%|*}
+	remainder=${probe#*|}
+	[ "${remainder}" != "${probe}" ] || return 1
+	marker=${remainder%%|*}
+	url=${remainder#*|}
+	[ "${url}" != "${remainder}" ] || return 1
+	valid_range "${expected}" 100 599 || return 1
+	case "${marker}" in ''|*[!A-Za-z0-9._~-]*) return 1 ;; esac
+	case "${url}" in http://*|https://*) ;; *) return 1 ;; esac
+}
+
 load_config() {
 	interval=$(uci -q get travel_router.connectivity.interval 2>/dev/null || true)
 	timeout=$(uci -q get travel_router.connectivity.timeout 2>/dev/null || true)
 	checkpoint_interval=$(uci -q get travel_router.connectivity.checkpoint_interval 2>/dev/null || true)
-	dns_name=$(uci -q get travel_router.connectivity.dns_name 2>/dev/null || true)
-	probe_url=$(uci -q get travel_router.connectivity.probe_url 2>/dev/null || true)
-	expected_status=$(uci -q get travel_router.connectivity.expected_status 2>/dev/null || true)
+	web_success_threshold=$(uci -q get travel_router.connectivity.web_success_threshold 2>/dev/null || true)
+	ip_success_threshold=$(uci -q get travel_router.connectivity.ip_success_threshold 2>/dev/null || true)
+	configured_web_probes=$(uci -q get travel_router.connectivity.web_probe 2>/dev/null || true)
+	configured_ip_probes=$(uci -q get travel_router.connectivity.ip_probe 2>/dev/null || true)
+	legacy_probe_url=$(uci -q get travel_router.connectivity.probe_url 2>/dev/null || true)
+	legacy_expected_status=$(uci -q get travel_router.connectivity.expected_status 2>/dev/null || true)
 	interfaces=$(uci -q get travel_router.connectivity.interface 2>/dev/null || true)
 
 	config_warning=0
@@ -498,23 +548,58 @@ load_config() {
 		checkpoint_interval=3600
 		config_warning=1
 	fi
-	if ! valid_range "${expected_status}" 100 599; then
-		expected_status=204
+
+	web_probes=''
+	web_probe_count=0
+	if [ -z "${configured_web_probes}" ]; then
+		configured_web_probes=${DEFAULT_WEB_PROBES}
+		if [ -n "${legacy_probe_url}" ] && [ "${legacy_probe_url}" != 'http://connectivitycheck.gstatic.com/generate_204' ]; then
+			valid_range "${legacy_expected_status}" 100 599 || legacy_expected_status=204
+			configured_web_probes="${legacy_expected_status}|-|${legacy_probe_url} 200|Microsoft~Connect~Test|http://www.msftconnecttest.com/connecttest.txt 200|success|http://detectportal.firefox.com/success.txt"
+		fi
+	fi
+	for probe in ${configured_web_probes}; do
+		if valid_web_probe "${probe}" && [ "${web_probe_count}" -lt "${MAX_WEB_PROBES}" ]; then
+			case " ${web_probes} " in *" ${probe} "*) config_warning=1; continue ;; esac
+			web_probes="${web_probes}${web_probes:+ }${probe}"
+			web_probe_count=$((web_probe_count + 1))
+		else
+			config_warning=1
+		fi
+	done
+	if [ "${web_probe_count}" -eq 0 ]; then
+		web_probes=${DEFAULT_WEB_PROBES}
+		web_probe_count=3
 		config_warning=1
 	fi
-	case "${dns_name}" in
-	''|-[A-Za-z0-9]*|*[!A-Za-z0-9._-]*)
-		dns_name=connectivitycheck.gstatic.com
+	if ! valid_range "${web_success_threshold}" 1 "${web_probe_count}"; then
+		web_success_threshold=2
+		[ "${web_probe_count}" -ge 2 ] || web_success_threshold=1
 		config_warning=1
-		;;
-	esac
-	case "${probe_url}" in
-	http://*|https://*) ;;
-	*)
-		probe_url=http://connectivitycheck.gstatic.com/generate_204
+	fi
+
+	ip_probes=''
+	ip_probe_count=0
+	[ -n "${configured_ip_probes}" ] || configured_ip_probes=${DEFAULT_IP_PROBES}
+	for address in ${configured_ip_probes}; do
+		if valid_ipv4 "${address}" && [ "${ip_probe_count}" -lt "${MAX_IP_PROBES}" ]; then
+			case " ${ip_probes} " in *" ${address} "*) config_warning=1; continue ;; esac
+			ip_probes="${ip_probes}${ip_probes:+ }${address}"
+			ip_probe_count=$((ip_probe_count + 1))
+		else
+			config_warning=1
+		fi
+	done
+	if [ "${ip_probe_count}" -eq 0 ]; then
+		ip_probes=${DEFAULT_IP_PROBES}
+		ip_probe_count=4
 		config_warning=1
-		;;
-	esac
+	fi
+	if ! valid_range "${ip_success_threshold}" 1 "${ip_probe_count}"; then
+		ip_success_threshold=2
+		[ "${ip_probe_count}" -ge 2 ] || ip_success_threshold=1
+		config_warning=1
+	fi
 
 	monitor_wwan=0
 	monitor_ethwan=0
@@ -683,36 +768,121 @@ process_events() {
 	refresh_overall_link
 }
 
+probe_web_target() {
+	interface=$1
+	l3_device=$2
+	index=$3
+	probe=$4
+	expected_status=${probe%%|*}
+	remainder=${probe#*|}
+	expected_marker=${remainder%%|*}
+	probe_url=${remainder#*|}
+	body_file=${RUNTIME_DIR}/${interface}.web-body.${index}
+	http_status=$(curl --interface "${l3_device}" --connect-timeout "${timeout}" --max-time "${timeout}" \
+		--silent --output "${body_file}" --write-out '%{http_code}' "${probe_url}" 2>/dev/null)
+	curl_status=$?
+	if [ "${curl_status}" -eq 6 ]; then result='0 dns_failed'
+	elif [ "${curl_status}" -eq 28 ]; then result='0 web_timeout'
+	elif [ "${curl_status}" -ne 0 ]; then result='0 web_failed'
+	elif [ "${http_status}" != "${expected_status}" ]; then
+		case "${http_status}" in 2??|3??) result='0 captive_portal' ;; *) result='0 unexpected_http_status' ;; esac
+	elif [ "${expected_marker}" != - ]; then
+		marker=$(printf '%s' "${expected_marker}" | tr '~' ' ')
+		if grep -Fq "${marker}" "${body_file}" 2>/dev/null; then result='1 none'; else result='0 captive_portal'; fi
+	else
+		result='1 none'
+	fi
+	rm -f "${body_file}"
+	printf '%s\n' "${result}"
+}
+
+probe_ip_target() {
+	l3_device=$1
+	address=$2
+	if ping -I "${l3_device}" -c 1 -W "${timeout}" "${address}" >/dev/null 2>&1; then printf '1\n'; else printf '0\n'; fi
+}
+
 probe_interface() {
 	interface=$1
 	status_file=${RUNTIME_DIR}/${interface}.ifstatus.$$
 	if ! ifstatus "${interface}" >"${status_file}" 2>/dev/null; then
 		rm -f "${status_file}"
-		printf '0 interface_unavailable\n'
+		printf '0 interface_unavailable 0 %s 0 %s\n' "${web_probe_count}" "${ip_probe_count}"
 		return 0
 	fi
 	l3_device=$(jsonfilter -i "${status_file}" -e '@.l3_device' 2>/dev/null)
 	dns_servers=$(jsonfilter -i "${status_file}" -e '@["dns-server"][*]' 2>/dev/null)
 	rm -f "${status_file}"
-	if [ -z "${l3_device}" ]; then printf '0 no_device\n'; return 0; fi
-	if [ -z "${dns_servers}" ]; then printf '0 no_dns_servers\n'; return 0; fi
+	if [ -z "${l3_device}" ]; then
+		printf '0 no_device 0 %s 0 %s\n' "${web_probe_count}" "${ip_probe_count}"
+		return 0
+	fi
 
-	dns_ok=0
-	for dns_server in ${dns_servers}; do
-		if nslookup "${dns_name}" "${dns_server}" >/dev/null 2>&1; then
-			dns_ok=1
-			break
-		fi
+	index=0
+	for probe in ${web_probes}; do
+		probe_web_target "${interface}" "${l3_device}" "${index}" "${probe}" >"${RUNTIME_DIR}/${interface}.web-result.${index}" &
+		index=$((index + 1))
 	done
-	if [ "${dns_ok}" -ne 1 ]; then printf '0 dns_failed\n'; return 0; fi
+	index=0
+	for address in ${ip_probes}; do
+		probe_ip_target "${l3_device}" "${address}" >"${RUNTIME_DIR}/${interface}.ip-result.${index}" &
+		index=$((index + 1))
+	done
+	wait
 
-	http_status=$(curl --interface "${l3_device}" --connect-timeout "${timeout}" --max-time "${timeout}" \
-		--silent --output /dev/null --write-out '%{http_code}' "${probe_url}" 2>/dev/null)
-	curl_status=$?
-	if [ "${curl_status}" -eq 28 ]; then printf '0 web_timeout\n'; return 0; fi
-	if [ "${curl_status}" -ne 0 ]; then printf '0 web_failed\n'; return 0; fi
-	if [ "${http_status}" = "${expected_status}" ]; then printf '1 none\n'; return 0; fi
-	case "${http_status}" in 2??|3??) printf '0 captive_portal\n' ;; *) printf '0 unexpected_http_status\n' ;; esac
+	web_successes=0
+	dns_failures=0
+	captive_failures=0
+	timeout_failures=0
+	index=0
+	while [ "${index}" -lt "${web_probe_count}" ]; do
+		result_file=${RUNTIME_DIR}/${interface}.web-result.${index}
+		IFS=' ' read -r target_success target_reason <"${result_file}" || true
+		rm -f "${result_file}"
+		if [ "${target_success}" = 1 ]; then web_successes=$((web_successes + 1)); fi
+		case "${target_reason}" in
+		dns_failed) dns_failures=$((dns_failures + 1)) ;;
+		captive_portal) captive_failures=$((captive_failures + 1)) ;;
+		web_timeout) timeout_failures=$((timeout_failures + 1)) ;;
+		esac
+		index=$((index + 1))
+	done
+	ip_successes=0
+	index=0
+	while [ "${index}" -lt "${ip_probe_count}" ]; do
+		result_file=${RUNTIME_DIR}/${interface}.ip-result.${index}
+		IFS=' ' read -r target_success <"${result_file}" || true
+		rm -f "${result_file}"
+		[ "${target_success}" != 1 ] || ip_successes=$((ip_successes + 1))
+		index=$((index + 1))
+	done
+
+	if [ "${web_successes}" -ge "${web_success_threshold}" ]; then
+		probe_result=1
+		probe_reason=none
+	elif [ "${captive_failures}" -gt 0 ]; then
+		probe_result=0
+		probe_reason=captive_portal
+	elif [ -z "${dns_servers}" ] && [ "${ip_successes}" -ge "${ip_success_threshold}" ]; then
+		probe_result=0
+		probe_reason=no_dns_servers_ip_reachable
+	elif [ "${dns_failures}" -eq "${web_probe_count}" ] && [ "${ip_successes}" -ge "${ip_success_threshold}" ]; then
+		probe_result=0
+		probe_reason=dns_failed_ip_reachable
+	elif [ "${dns_failures}" -eq "${web_probe_count}" ]; then
+		probe_result=0
+		probe_reason=dns_failed
+	elif [ "${ip_successes}" -ge "${ip_success_threshold}" ]; then
+		probe_result=0
+		probe_reason=web_failed_ip_reachable
+	elif [ "${timeout_failures}" -eq "${web_probe_count}" ]; then
+		probe_result=0
+		probe_reason=web_timeout
+	else
+		probe_result=0
+		probe_reason=web_failed
+	fi
+	printf '%s %s %s %s %s %s\n' "${probe_result}" "${probe_reason}" "${web_successes}" "${web_probe_count}" "${ip_successes}" "${ip_probe_count}"
 }
 
 run_probes() {
@@ -723,16 +893,24 @@ run_probes() {
 		if [ "${monitored}" -eq 1 ] && [ "${link}" -eq 1 ]; then
 			probe_interface "${scope}" >"${result_file}" &
 		else
-			printf '0 link_down\n' >"${result_file}"
+			printf '0 link_down 0 %s 0 %s\n' "${web_probe_count}" "${ip_probe_count}" >"${result_file}"
 		fi
 	done
 	wait
 	for scope in wwan ethwan; do
 		result_file=${RUNTIME_DIR}/${scope}.probe.$$
-		IFS=' ' read -r result reason <"${result_file}" || true
+		IFS=' ' read -r result reason web_successes web_total ip_successes ip_total <"${result_file}" || true
 		rm -f "${result_file}"
 		[ "${result}" = 1 ] || result=0
 		case "${reason}" in ''|*[!a-z0-9_]*) reason=unknown ;; esac
+		for evidence in web_successes web_total ip_successes ip_total; do
+			value=$(get_value "${evidence}")
+			is_uint "${value}" || set_value "${evidence}" 0
+		done
+		set_value "${scope}_web_successes" "${web_successes}"
+		set_value "${scope}_web_total" "${web_total}"
+		set_value "${scope}_ip_successes" "${ip_successes}"
+		set_value "${scope}_ip_total" "${ip_total}"
 		set_internet "${scope}" "${result}" "${reason}"
 	done
 	wwan_state=$(get_value wwan_internet)
@@ -746,13 +924,21 @@ run_probes() {
 	elif [ "$(get_value overall_link)" -eq 0 ]; then
 		overall_reason=link_down
 	elif [ "$(get_value wwan_link)" -eq 1 ] && [ "$(get_value ethwan_link)" -eq 1 ]; then
-		overall_reason=all_upstreams_failed
+		wwan_reason=$(get_value wwan_failure_reason)
+		ethwan_reason=$(get_value ethwan_failure_reason)
+		if [ "${wwan_reason}" = "${ethwan_reason}" ]; then overall_reason=${wwan_reason}; else overall_reason=all_upstreams_failed; fi
 	elif [ "$(get_value wwan_link)" -eq 1 ]; then
 		overall_reason=$(get_value wwan_failure_reason)
 	else
 		overall_reason=$(get_value ethwan_failure_reason)
 	fi
 	set_internet overall "${overall_state}" "${overall_reason}"
+	overall_web_successes=$(get_value wwan_web_successes)
+	[ "$(get_value ethwan_web_successes)" -le "${overall_web_successes}" ] || overall_web_successes=$(get_value ethwan_web_successes)
+	overall_ip_successes=$(get_value wwan_ip_successes)
+	[ "$(get_value ethwan_ip_successes)" -le "${overall_ip_successes}" ] || overall_ip_successes=$(get_value ethwan_ip_successes)
+	set_value overall_web_total "${web_probe_count}"
+	set_value overall_ip_total "${ip_probe_count}"
 	refresh_route_status
 	last_probe_at=$(epoch_now)
 }

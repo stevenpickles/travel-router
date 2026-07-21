@@ -16,10 +16,19 @@ acl=${ROOT}/files/usr/share/rpcd/acl.d/travel-router-connectivity.json
 for required in "${service}" "${hotplug}" "${keep}" "${view}" "${acl}"; do
 	[[ -s "${required}" ]] || fail "connectivity integration file is missing: ${required}"
 done
-grep -A10 "config connectivity 'connectivity'" "${config}" | grep -Fq "option interval '60'" || fail '60-second probe interval is missing'
-grep -A10 "config connectivity 'connectivity'" "${config}" | grep -Fq "option checkpoint_interval '3600'" || fail 'hourly persistence checkpoint is missing'
-grep -A10 "config connectivity 'connectivity'" "${config}" | grep -Fq "list interface 'wwan'" || fail 'wwan is not monitored'
-grep -A10 "config connectivity 'connectivity'" "${config}" | grep -Fq "list interface 'ethwan'" || fail 'ethwan is not monitored'
+connectivity_block=$(sed -n "/config connectivity 'connectivity'/,/^$/p" "${config}")
+assert_contains "${connectivity_block}" "option interval '60'" '60-second probe interval is missing'
+assert_contains "${connectivity_block}" "option checkpoint_interval '3600'" 'hourly persistence checkpoint is missing'
+assert_contains "${connectivity_block}" "option web_success_threshold '2'" 'web probe quorum is missing'
+assert_contains "${connectivity_block}" "option ip_success_threshold '2'" 'fixed-IP probe quorum is missing'
+for endpoint in connectivitycheck.gstatic.com www.msftconnecttest.com detectportal.firefox.com; do
+	assert_contains "${connectivity_block}" "${endpoint}" "web probe endpoint is missing: ${endpoint}"
+done
+for address in 1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4; do
+	assert_contains "${connectivity_block}" "list ip_probe '${address}'" "fixed-IP probe is missing: ${address}"
+done
+assert_contains "${connectivity_block}" "list interface 'wwan'" 'wwan is not monitored'
+assert_contains "${connectivity_block}" "list interface 'ethwan'" 'ethwan is not monitored'
 grep -Fq 'travel-router-connectivity" enable' "${bootstrap}" || fail 'connectivity service is not enabled at first boot'
 grep -Fq 'procd_set_param respawn' "${service}" || fail 'connectivity service is not supervised'
 grep -Fq '/etc/travel-router/connectivity.state' "${keep}" || fail 'statistics are not preserved through sysupgrade'

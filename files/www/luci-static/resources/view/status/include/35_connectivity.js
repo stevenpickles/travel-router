@@ -51,7 +51,7 @@ function reasonAdvice(reason) {
 		web_failed_ip_reachable: _('IP connectivity works; check DNS, HTTP interception, or blocked probe hostnames.'),
 		captive_portal: _('Open the upstream login page and complete captive-portal authentication.'),
 		unexpected_http_status: _('Check whether the probe is intercepted or its expected response changed.'),
-		all_upstreams_failed: _('Check both uplinks; neither currently passes DNS and web verification.'),
+		all_upstreams_failed: _('Check both uplinks; neither currently passes hostname verification.'),
 		unknown: _('Inspect the uplink state and run a fresh connectivity check.')
 	};
 	return advice[reason] || advice.unknown;
@@ -365,7 +365,7 @@ return baseclass.extend({
 		var internetDetail;
 		if (!data.last_probe_at) {
 			internetNow = statusLabel(_('Waiting'), 'notice');
-			internetDetail = _('No DNS and web probe has completed yet');
+			internetDetail = _('No connectivity probe cycle has completed yet');
 		}
 		else if (stale) {
 			internetNow = statusLabel(_('Stale'), 'notice');
@@ -579,12 +579,12 @@ return baseclass.extend({
 			timelineView(data),
 			stale
 				? E('div', { 'class': 'alert-message warning' }, [
-					_('Connectivity status is stale. The last completed DNS and web probe was %s ago.').format(formatDuration(age))
+					_('Connectivity status is stale. The last completed probe cycle was %s ago.').format(formatDuration(age))
 				])
 				: E('p', { 'class': 'cbi-section-descr' }, [
 					data.last_probe_at
-						? _('Last DNS and web probe: %s.').format(formatDate(data.last_probe_at))
-						: _('Waiting for the first DNS and web probe.')
+						? _('Last probe cycle: %s.').format(formatDate(data.last_probe_at))
+						: _('Waiting for the first connectivity probe cycle.')
 				]),
 			E('h4', {}, [ _('Uplink details') ]),
 			E('div', { 'style': 'display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,22em),1fr));gap:.75em' }, uplinkCards),

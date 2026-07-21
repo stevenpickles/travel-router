@@ -96,18 +96,18 @@ Changes default to a 120-second rollback window. Moving the active management po
 
 ## Connectivity statistics
 
-LuCI's **Status → Overview** page reports overall, Wi-Fi, and Ethernet upstream status, current and cumulative connection time, disconnect/reconnect counts, outage duration and cause, and verified internet availability since the last reset. It also retains the 20 most recent completed outages. Powered-off time is excluded.
+LuCI's **Status → Overview** page leads with cards for current internet state, rolling 24-hour availability, router-wide outages, and uninterrupted verified-internet time. A secondary table reports Wi-Fi and Ethernet connection time, availability, and events, while the 20 most recent completed outages identify whether clients lost internet or another uplink may have preserved service. Powered-off time is excluded from availability denominators.
 
 The monitor requires both a DNS lookup and an HTTP response with the configured status code. Its defaults probe once per minute and use the captive-portal canary at `http://connectivitycheck.gstatic.com/generate_204`; redirects and unexpected responses are considered offline.
 
-Overall availability is verified-internet time divided by router-on time. Each individual upstream's availability is divided by the time that upstream had a link, so a deliberately unused interface does not lower its percentage; an interface that has never linked displays **N/A**. Failure labels distinguish a disconnected link, missing interface/device/DNS configuration, DNS failure, web timeout/failure, captive portal, and unexpected HTTP response.
+Overall availability is verified-internet time divided by router-on time. Each individual upstream's availability is divided by the time that upstream had a link, so a deliberately unused interface does not lower its percentage; an interface that has never linked displays **N/A**. The 24-hour values use bounded 15-minute buckets and become representative as observations accumulate. Failure labels distinguish a disconnected link, missing interface/device/DNS configuration, DNS failure, web timeout/failure, captive portal, and unexpected HTTP response. A result older than twice the configured interval plus one probe timeout is shown as stale instead of online.
 
 ```sh
 travel-router-connectivity status
 travel-router-connectivity reset
 ```
 
-Probe URL, DNS name, interval, timeout, expected response, checkpoint interval, and monitored interfaces are configurable in `/etc/config/travel_router`. Statistics and outage history are checkpointed hourly and on an orderly shutdown, and both survive sysupgrade. An abrupt power loss can discard up to one hour of recent measurements. Resetting statistics also clears the completed-outage list.
+Probe URL, DNS name, interval, timeout, expected response, checkpoint interval, and monitored interfaces are configurable in `/etc/config/travel_router`. Statistics, outage history, and the rolling window are checkpointed hourly and on an orderly shutdown, and all survive sysupgrade. An abrupt power loss can discard up to one hour of recent measurements. Resetting statistics also clears the completed-outage list and rolling window.
 
 ## Security and recovery
 

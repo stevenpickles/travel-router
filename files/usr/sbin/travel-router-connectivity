@@ -1,0 +1,477 @@
+#!/bin/sh
+set -u
+
+# State fields are deliberately accessed through fixed-key helper functions.
+# shellcheck disable=SC2034,SC2154
+RUNTIME_DIR=${TR_CONNECTIVITY_RUNTIME_DIR:-/var/run/travel-router-connectivity}
+PERSISTENT_FILE=${TR_CONNECTIVITY_STATE_FILE:-/etc/travel-router/connectivity.state}
+STATUS_FILE=${RUNTIME_DIR}/status.json
+LIVE_FILE=${RUNTIME_DIR}/live.state
+PID_FILE=${RUNTIME_DIR}/monitor.pid
+RESET_FILE=${RUNTIME_DIR}/reset.request
+EVENT_DIR=${RUNTIME_DIR}/events
+BOOT_ID_FILE=${TR_CONNECTIVITY_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}
+UPTIME_FILE=${TR_CONNECTIVITY_UPTIME_FILE:-/proc/uptime}
+MAX_LOOPS=${TR_CONNECTIVITY_MAX_LOOPS:-0}
+
+usage() {
+	cat <<'EOF'
+Usage:
+  travel-router-connectivity status
+  travel-router-connectivity reset
+  travel-router-connectivity run
+EOF
+}
+
+log() {
+	logger -t travel-router-connectivity -- "$*" 2>/dev/null || true
+}
+
+is_uint() {
+	case "${1:-}" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac
+}
+
+monotonic_now() {
+	value=0
+	if [ -r "${UPTIME_FILE}" ]; then
+		IFS='. ' read -r value _ <"${UPTIME_FILE}" || value=0
+	fi
+	is_uint "${value}" || value=0
+	printf '%s\n' "${value}"
+}
+
+epoch_now() {
+	value=0
+	value=$(date +%s 2>/dev/null) || value=0
+	is_uint "${value}" || value=0
+	[ "${value}" -ge 1609459200 ] 2>/dev/null || value=0
+	printf '%s\n' "${value}"
+}
+
+get_value() {
+	eval "printf '%s' \"\${$1}\""
+}
+
+set_value() {
+	eval "$1=\$2"
+}
+
+add_value() {
+	key=$1
+	amount=$2
+	current=$(get_value "${key}")
+	set_value "${key}" "$((current + amount))"
+}
+
+initialize_state() {
+	period_started_at=0
+	observed_seconds=0
+	last_probe_at=0
+	last_mono=0
+	checkpoint_mono=0
+	boot_id=''
+	for scope in overall wwan ethwan; do
+		set_value "${scope}_link" 0
+		set_value "${scope}_ever" 0
+		set_value "${scope}_up_seconds" 0
+		set_value "${scope}_disconnects" 0
+		set_value "${scope}_reconnects" 0
+		set_value "${scope}_internet" 0
+		set_value "${scope}_internet_seconds" 0
+	done
+}
+
+load_state() {
+	state_file=$1
+	[ -s "${state_file}" ] || return 1
+	while IFS='=' read -r key value; do
+		case "${key}" in
+		boot_id)
+			case "${value}" in *[!A-Fa-f0-9-]*|'') continue ;; esac
+			boot_id=${value}
+			;;
+		period_started_at|observed_seconds|last_probe_at|last_mono|checkpoint_mono|\
+		overall_link|overall_ever|overall_up_seconds|overall_disconnects|overall_reconnects|overall_internet|overall_internet_seconds|\
+		wwan_link|wwan_ever|wwan_up_seconds|wwan_disconnects|wwan_reconnects|wwan_internet|wwan_internet_seconds|\
+		ethwan_link|ethwan_ever|ethwan_up_seconds|ethwan_disconnects|ethwan_reconnects|ethwan_internet|ethwan_internet_seconds)
+			is_uint "${value}" || continue
+			set_value "${key}" "${value}"
+			;;
+		esac
+	done <"${state_file}"
+}
+
+write_state() {
+	destination=$1
+	include_runtime=$2
+	directory=${destination%/*}
+	mkdir -p "${directory}" || return 1
+	temporary=${destination}.tmp.$$
+	{
+		printf 'period_started_at=%s\n' "${period_started_at}"
+		printf 'observed_seconds=%s\n' "${observed_seconds}"
+		printf 'last_probe_at=%s\n' "${last_probe_at}"
+		for scope in overall wwan ethwan; do
+			for field in ever up_seconds disconnects reconnects internet_seconds; do
+				key=${scope}_${field}
+				printf '%s=%s\n' "${key}" "$(get_value "${key}")"
+			done
+		done
+		if [ "${include_runtime}" -eq 1 ]; then
+			printf 'boot_id=%s\n' "${boot_id}"
+			printf 'last_mono=%s\n' "${last_mono}"
+			printf 'checkpoint_mono=%s\n' "${checkpoint_mono}"
+			for scope in overall wwan ethwan; do
+				printf '%s_link=%s\n' "${scope}" "$(get_value "${scope}_link")"
+				printf '%s_internet=%s\n' "${scope}" "$(get_value "${scope}_internet")"
+			done
+		fi
+	} >"${temporary}" || return 1
+	chmod 0600 "${temporary}"
+	mv "${temporary}" "${destination}"
+}
+
+percentage() {
+	numerator=$1
+	denominator=$2
+	if [ "${denominator}" -eq 0 ]; then
+		printf '0.00'
+	else
+		hundredths=$((numerator * 10000 / denominator))
+		printf '%s.%02d' "$((hundredths / 100))" "$((hundredths % 100))"
+	fi
+}
+
+write_status() {
+	temporary=${STATUS_FILE}.tmp.$$
+	{
+		printf '{"running":true,"period_started_at":%s,"observed_seconds":%s,"last_probe_at":%s,"scopes":{' \
+			"${period_started_at}" "${observed_seconds}" "${last_probe_at}"
+		separator=''
+		for scope in overall wwan ethwan; do
+			link=$(get_value "${scope}_link")
+			internet=$(get_value "${scope}_internet")
+			up_seconds=$(get_value "${scope}_up_seconds")
+			internet_seconds=$(get_value "${scope}_internet_seconds")
+			disconnects=$(get_value "${scope}_disconnects")
+			reconnects=$(get_value "${scope}_reconnects")
+			percent=$(percentage "${internet_seconds}" "${observed_seconds}")
+			printf '%s"%s":{"link_up":%s,"internet_up":%s,"link_up_seconds":%s,"disconnects":%s,"reconnects":%s,"internet_up_seconds":%s,"internet_percent":%s}' \
+				"${separator}" "${scope}" "${link}" "${internet}" "${up_seconds}" "${disconnects}" "${reconnects}" "${internet_seconds}" "${percent}"
+			separator=','
+		done
+		printf '}}\n'
+	} >"${temporary}" || return 1
+	chmod 0644 "${temporary}"
+	mv "${temporary}" "${STATUS_FILE}"
+}
+
+valid_range() {
+	is_uint "$1" && [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]
+}
+
+load_config() {
+	interval=$(uci -q get travel_router.connectivity.interval 2>/dev/null || true)
+	timeout=$(uci -q get travel_router.connectivity.timeout 2>/dev/null || true)
+	checkpoint_interval=$(uci -q get travel_router.connectivity.checkpoint_interval 2>/dev/null || true)
+	dns_name=$(uci -q get travel_router.connectivity.dns_name 2>/dev/null || true)
+	probe_url=$(uci -q get travel_router.connectivity.probe_url 2>/dev/null || true)
+	expected_status=$(uci -q get travel_router.connectivity.expected_status 2>/dev/null || true)
+	interfaces=$(uci -q get travel_router.connectivity.interface 2>/dev/null || true)
+
+	config_warning=0
+	if ! valid_range "${interval}" 10 3600; then
+		interval=60
+		config_warning=1
+	fi
+	if ! valid_range "${timeout}" 1 30; then
+		timeout=5
+		config_warning=1
+	fi
+	if ! valid_range "${checkpoint_interval}" 300 86400; then
+		checkpoint_interval=3600
+		config_warning=1
+	fi
+	if ! valid_range "${expected_status}" 100 599; then
+		expected_status=204
+		config_warning=1
+	fi
+	case "${dns_name}" in
+	''|-[A-Za-z0-9]*|*[!A-Za-z0-9._-]*)
+		dns_name=connectivitycheck.gstatic.com
+		config_warning=1
+		;;
+	esac
+	case "${probe_url}" in
+	http://*|https://*) ;;
+	*)
+		probe_url=http://connectivitycheck.gstatic.com/generate_204
+		config_warning=1
+		;;
+	esac
+
+	monitor_wwan=0
+	monitor_ethwan=0
+	valid_interfaces=0
+	for interface in ${interfaces:-wwan ethwan}; do
+		case "${interface}" in
+		wwan) monitor_wwan=1; valid_interfaces=1 ;;
+		ethwan) monitor_ethwan=1; valid_interfaces=1 ;;
+		*) config_warning=1 ;;
+		esac
+	done
+	if [ "${valid_interfaces}" -eq 0 ]; then
+		monitor_wwan=1
+		monitor_ethwan=1
+		config_warning=1
+	fi
+	[ "${config_warning}" -eq 0 ] || log 'invalid connectivity configuration; using safe defaults where required'
+}
+
+interface_is_up() {
+	interface=$1
+	[ "$(ifstatus "${interface}" 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null)" = true ]
+}
+
+set_link() {
+	scope=$1
+	new_state=$2
+	old_state=$(get_value "${scope}_link")
+	[ "${old_state}" -ne "${new_state}" ] || return 0
+	set_value "${scope}_link" "${new_state}"
+	if [ "${new_state}" -eq 0 ]; then
+		add_value "${scope}_disconnects" 1
+		set_value "${scope}_internet" 0
+	else
+		ever=$(get_value "${scope}_ever")
+		if [ "${ever}" -eq 1 ]; then
+			add_value "${scope}_reconnects" 1
+		else
+			set_value "${scope}_ever" 1
+		fi
+	fi
+}
+
+refresh_overall_link() {
+	new_state=0
+	wwan_state=$(get_value wwan_link)
+	ethwan_state=$(get_value ethwan_link)
+	if [ "${wwan_state}" -eq 1 ] || [ "${ethwan_state}" -eq 1 ]; then
+		new_state=1
+	fi
+	set_link overall "${new_state}"
+}
+
+poll_links() {
+	if [ "${monitor_wwan}" -eq 1 ] && interface_is_up wwan; then set_link wwan 1; else set_link wwan 0; fi
+	if [ "${monitor_ethwan}" -eq 1 ] && interface_is_up ethwan; then set_link ethwan 1; else set_link ethwan 0; fi
+	refresh_overall_link
+}
+
+process_events() {
+	for event_file in "${EVENT_DIR}"/event.*; do
+		[ -f "${event_file}" ] || continue
+		IFS=' ' read -r interface action <"${event_file}" || true
+		rm -f "${event_file}"
+		case "${interface}:${action}" in
+		wwan:ifup) [ "${monitor_wwan}" -eq 0 ] || set_link wwan 1 ;;
+		wwan:ifdown) [ "${monitor_wwan}" -eq 0 ] || set_link wwan 0 ;;
+		ethwan:ifup) [ "${monitor_ethwan}" -eq 0 ] || set_link ethwan 1 ;;
+		ethwan:ifdown) [ "${monitor_ethwan}" -eq 0 ] || set_link ethwan 0 ;;
+		esac
+	done
+	refresh_overall_link
+}
+
+probe_interface() {
+	interface=$1
+	status_file=${RUNTIME_DIR}/${interface}.ifstatus.$$
+	if ! ifstatus "${interface}" >"${status_file}" 2>/dev/null; then
+		rm -f "${status_file}"
+		return 1
+	fi
+	l3_device=$(jsonfilter -i "${status_file}" -e '@.l3_device' 2>/dev/null)
+	dns_servers=$(jsonfilter -i "${status_file}" -e '@["dns-server"][*]' 2>/dev/null)
+	rm -f "${status_file}"
+	[ -n "${l3_device}" ] && [ -n "${dns_servers}" ] || return 1
+
+	dns_ok=0
+	for dns_server in ${dns_servers}; do
+		if nslookup "${dns_name}" "${dns_server}" >/dev/null 2>&1; then
+			dns_ok=1
+			break
+		fi
+	done
+	[ "${dns_ok}" -eq 1 ] || return 1
+
+	http_status=$(curl --interface "${l3_device}" --connect-timeout "${timeout}" --max-time "${timeout}" \
+		--silent --output /dev/null --write-out '%{http_code}' "${probe_url}" 2>/dev/null) || return 1
+	[ "${http_status}" = "${expected_status}" ]
+}
+
+run_probes() {
+	for scope in wwan ethwan; do
+		result_file=${RUNTIME_DIR}/${scope}.probe.$$
+		link=$(get_value "${scope}_link")
+		monitored=$(get_value "monitor_${scope}")
+		if [ "${monitored}" -eq 1 ] && [ "${link}" -eq 1 ]; then
+			( if probe_interface "${scope}"; then printf '1\n'; else printf '0\n'; fi ) >"${result_file}" &
+		else
+			printf '0\n' >"${result_file}"
+		fi
+	done
+	wait
+	for scope in wwan ethwan; do
+		result_file=${RUNTIME_DIR}/${scope}.probe.$$
+		result=$(sed -n '1p' "${result_file}" 2>/dev/null)
+		rm -f "${result_file}"
+		[ "${result}" = 1 ] || result=0
+		set_value "${scope}_internet" "${result}"
+	done
+	wwan_state=$(get_value wwan_internet)
+	ethwan_state=$(get_value ethwan_internet)
+	overall_state=0
+	if [ "${wwan_state}" -eq 1 ] || [ "${ethwan_state}" -eq 1 ]; then
+		overall_state=1
+	fi
+	set_value overall_internet "${overall_state}"
+	last_probe_at=$(epoch_now)
+}
+
+accumulate_to() {
+	now=$1
+	delta=$((now - last_mono))
+	[ "${delta}" -ge 0 ] || delta=0
+	observed_seconds=$((observed_seconds + delta))
+	for scope in overall wwan ethwan; do
+		link=$(get_value "${scope}_link")
+		internet=$(get_value "${scope}_internet")
+		[ "${link}" -eq 0 ] || add_value "${scope}_up_seconds" "${delta}"
+		[ "${internet}" -eq 0 ] || add_value "${scope}_internet_seconds" "${delta}"
+	done
+	last_mono=${now}
+}
+
+reset_state() {
+	period_started_at=$(epoch_now)
+	observed_seconds=0
+	last_probe_at=0
+	for scope in overall wwan ethwan; do
+		link=$(get_value "${scope}_link")
+		set_value "${scope}_ever" "${link}"
+		set_value "${scope}_up_seconds" 0
+		set_value "${scope}_disconnects" 0
+		set_value "${scope}_reconnects" 0
+		set_value "${scope}_internet_seconds" 0
+	done
+	checkpoint_mono=${last_mono}
+	rm -f "${RESET_FILE}"
+	write_state "${PERSISTENT_FILE}" 0 || log 'unable to persist reset statistics'
+	log 'connectivity statistics reset'
+}
+
+shutdown_monitor() {
+	now=$(monotonic_now)
+	accumulate_to "${now}"
+	write_state "${LIVE_FILE}" 1 || true
+	write_state "${PERSISTENT_FILE}" 0 || log 'unable to save connectivity statistics during shutdown'
+	write_status || true
+	rm -f "${PID_FILE}"
+	exit 0
+}
+
+run_monitor() {
+	umask 077
+	mkdir -p "${RUNTIME_DIR}" "${EVENT_DIR}" "${PERSISTENT_FILE%/*}" || exit 1
+	printf '%s\n' "$$" >"${PID_FILE}"
+	trap 'touch "${RESET_FILE}"' USR1
+	trap 'shutdown_monitor' TERM INT
+
+	initialize_state
+	load_config
+	current_boot_id=$(sed -n '1p' "${BOOT_ID_FILE}" 2>/dev/null)
+	case "${current_boot_id}" in *[!A-Fa-f0-9-]*|'') current_boot_id=unknown ;; esac
+	load_state "${PERSISTENT_FILE}" || true
+	if [ -s "${LIVE_FILE}" ]; then
+		live_boot_id=$(sed -n 's/^boot_id=//p' "${LIVE_FILE}" | sed -n '1p')
+		if [ "${live_boot_id}" = "${current_boot_id}" ]; then
+			load_state "${LIVE_FILE}" || true
+		fi
+	fi
+	boot_id=${current_boot_id}
+	now=$(monotonic_now)
+	if [ "${last_mono}" -eq 0 ] || [ "${last_mono}" -gt "${now}" ]; then
+		last_mono=0
+		accumulate_to "${now}"
+	fi
+	[ "${period_started_at}" -ne 0 ] || period_started_at=$(epoch_now)
+	poll_links
+	for scope in overall wwan ethwan; do
+		link=$(get_value "${scope}_link")
+		[ "${link}" -eq 0 ] || set_value "${scope}_ever" 1
+	done
+	checkpoint_mono=${now}
+	next_probe=${now}
+	next_link_poll=${now}
+	loop_count=0
+	is_uint "${MAX_LOOPS}" || MAX_LOOPS=0
+
+	while :; do
+		now=$(monotonic_now)
+		accumulate_to "${now}"
+		[ ! -f "${RESET_FILE}" ] || reset_state
+		process_events
+		if [ "${now}" -ge "${next_link_poll}" ]; then
+			poll_links
+			next_link_poll=$((now + 2))
+		fi
+		if [ "${now}" -ge "${next_probe}" ]; then
+			run_probes
+			now=$(monotonic_now)
+			accumulate_to "${now}"
+			next_probe=$((now + interval))
+		fi
+		[ "${period_started_at}" -ne 0 ] || period_started_at=$(epoch_now)
+		write_state "${LIVE_FILE}" 1 || log 'unable to save live connectivity state'
+		write_status || log 'unable to publish connectivity status'
+		if [ $((now - checkpoint_mono)) -ge "${checkpoint_interval}" ]; then
+			write_state "${PERSISTENT_FILE}" 0 || log 'unable to checkpoint connectivity statistics'
+			checkpoint_mono=${now}
+		fi
+		loop_count=$((loop_count + 1))
+		[ "${MAX_LOOPS}" -eq 0 ] || [ "${loop_count}" -lt "${MAX_LOOPS}" ] || shutdown_monitor
+		sleep 1
+	done
+}
+
+queue_event() {
+	interface=${1:-}
+	action=${2:-}
+	case "${interface}:${action}" in wwan:ifup|wwan:ifdown|ethwan:ifup|ethwan:ifdown) ;; *) exit 0 ;; esac
+	mkdir -p "${EVENT_DIR}" || exit 0
+	event_file=$(mktemp "${EVENT_DIR}/event.XXXXXX") || exit 0
+	printf '%s %s\n' "${interface}" "${action}" >"${event_file}"
+}
+
+request_reset() {
+	mkdir -p "${RUNTIME_DIR}"
+	touch "${RESET_FILE}"
+	if [ -s "${PID_FILE}" ]; then
+		pid=$(sed -n '1p' "${PID_FILE}")
+		if is_uint "${pid}"; then kill -USR1 "${pid}" 2>/dev/null || true; fi
+	fi
+	sleep 1
+	[ ! -s "${STATUS_FILE}" ] || cat "${STATUS_FILE}"
+}
+
+command=${1:-}
+case "${command}" in
+run) run_monitor ;;
+status)
+	if [ -s "${STATUS_FILE}" ]; then cat "${STATUS_FILE}"; else printf '{"running":false}\n'; fi
+	;;
+reset) request_reset ;;
+event) queue_event "${2:-}" "${3:-}" ;;
+-h|--help|'') usage ;;
+*) usage >&2; exit 2 ;;
+esac

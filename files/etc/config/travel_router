@@ -1,2 +1,13 @@
 config ethernet 'ethernet'
 	option mode 'lan'
+
+config connectivity 'connectivity'
+	option enabled '1'
+	option interval '60'
+	option timeout '5'
+	option checkpoint_interval '3600'
+	option dns_name 'connectivitycheck.gstatic.com'
+	option probe_url 'http://connectivitycheck.gstatic.com/generate_204'
+	option expected_status '204'
+	list interface 'wwan'
+	list interface 'ethwan'

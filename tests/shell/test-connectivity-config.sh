@@ -24,6 +24,7 @@ grep -Fq '/etc/init.d/travel-router-connectivity enable' "${bootstrap}" || fail 
 grep -Fq 'procd_set_param respawn' "${service}" || fail 'connectivity service is not supervised'
 grep -Fq '/etc/travel-router/connectivity.state' "${keep}" || fail 'statistics are not preserved through sysupgrade'
 grep -Fq '/etc/travel-router/connectivity.history' "${keep}" || fail 'outage history is not preserved through sysupgrade'
+grep -Fq '/etc/travel-router/connectivity.window' "${keep}" || fail 'rolling metrics are not preserved through sysupgrade'
 grep -Fq "'require baseclass'" "${view}" || fail 'LuCI overview include is malformed'
 grep -Fq "fs.exec('/usr/sbin/travel-router-connectivity', [ 'status' ])" "${view}" || fail 'LuCI status command is missing'
 grep -Fq "fs.exec('/usr/sbin/travel-router-connectivity', [ 'reset' ])" "${view}" || fail 'LuCI reset command is missing'

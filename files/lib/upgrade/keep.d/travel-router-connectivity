@@ -1,2 +1,3 @@
 /etc/travel-router/connectivity.state
 /etc/travel-router/connectivity.history
+/etc/travel-router/connectivity.window

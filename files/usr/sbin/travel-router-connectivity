@@ -8,6 +8,7 @@ PERSISTENT_FILE=${TR_CONNECTIVITY_STATE_FILE:-/etc/travel-router/connectivity.st
 STATUS_FILE=${RUNTIME_DIR}/status.json
 LIVE_FILE=${RUNTIME_DIR}/live.state
 LIVE_HISTORY_FILE=${RUNTIME_DIR}/history.tsv
+LIVE_WINDOW_FILE=${RUNTIME_DIR}/window.tsv
 PID_FILE=${RUNTIME_DIR}/monitor.pid
 RESET_FILE=${RUNTIME_DIR}/reset.request
 EVENT_DIR=${RUNTIME_DIR}/events
@@ -15,7 +16,11 @@ BOOT_ID_FILE=${TR_CONNECTIVITY_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}
 UPTIME_FILE=${TR_CONNECTIVITY_UPTIME_FILE:-/proc/uptime}
 MAX_LOOPS=${TR_CONNECTIVITY_MAX_LOOPS:-0}
 HISTORY_FILE=${TR_CONNECTIVITY_HISTORY_FILE:-${PERSISTENT_FILE%/*}/connectivity.history}
+WINDOW_FILE=${TR_CONNECTIVITY_WINDOW_FILE:-${PERSISTENT_FILE%/*}/connectivity.window}
 HISTORY_LIMIT=20
+WINDOW_SECONDS=86400
+WINDOW_BUCKET_SECONDS=900
+WINDOW_BUCKET_LIMIT=96
 
 usage() {
 	cat <<'EOF'
@@ -81,6 +86,7 @@ initialize_state() {
 		set_value "${scope}_disconnects" 0
 		set_value "${scope}_reconnects" 0
 		set_value "${scope}_internet" 0
+		set_value "${scope}_internet_since" 0
 		set_value "${scope}_internet_ever" 0
 		set_value "${scope}_outage_since" 0
 		set_value "${scope}_outage_started_at" 0
@@ -103,9 +109,9 @@ load_state() {
 			boot_id=${value}
 			;;
 		period_started_at|observed_seconds|last_probe_at|last_mono|checkpoint_mono|\
-		overall_link|overall_ever|overall_link_since|overall_up_seconds|overall_disconnects|overall_reconnects|overall_internet|overall_internet_ever|overall_outage_since|overall_outage_started_at|overall_internet_seconds|overall_last_disconnect_at|overall_last_reconnect_at|overall_last_outage_seconds|\
-		wwan_link|wwan_ever|wwan_link_since|wwan_up_seconds|wwan_disconnects|wwan_reconnects|wwan_internet|wwan_internet_ever|wwan_outage_since|wwan_outage_started_at|wwan_internet_seconds|wwan_last_disconnect_at|wwan_last_reconnect_at|wwan_last_outage_seconds|\
-		ethwan_link|ethwan_ever|ethwan_link_since|ethwan_up_seconds|ethwan_disconnects|ethwan_reconnects|ethwan_internet|ethwan_internet_ever|ethwan_outage_since|ethwan_outage_started_at|ethwan_internet_seconds|ethwan_last_disconnect_at|ethwan_last_reconnect_at|ethwan_last_outage_seconds)
+		overall_link|overall_ever|overall_link_since|overall_up_seconds|overall_disconnects|overall_reconnects|overall_internet|overall_internet_since|overall_internet_ever|overall_outage_since|overall_outage_started_at|overall_internet_seconds|overall_last_disconnect_at|overall_last_reconnect_at|overall_last_outage_seconds|\
+		wwan_link|wwan_ever|wwan_link_since|wwan_up_seconds|wwan_disconnects|wwan_reconnects|wwan_internet|wwan_internet_since|wwan_internet_ever|wwan_outage_since|wwan_outage_started_at|wwan_internet_seconds|wwan_last_disconnect_at|wwan_last_reconnect_at|wwan_last_outage_seconds|\
+		ethwan_link|ethwan_ever|ethwan_link_since|ethwan_up_seconds|ethwan_disconnects|ethwan_reconnects|ethwan_internet|ethwan_internet_since|ethwan_internet_ever|ethwan_outage_since|ethwan_outage_started_at|ethwan_internet_seconds|ethwan_last_disconnect_at|ethwan_last_reconnect_at|ethwan_last_outage_seconds)
 			is_uint "${value}" || continue
 			set_value "${key}" "${value}"
 			;;
@@ -138,7 +144,7 @@ write_state() {
 			printf 'last_mono=%s\n' "${last_mono}"
 			printf 'checkpoint_mono=%s\n' "${checkpoint_mono}"
 			for scope in overall wwan ethwan; do
-				for field in link link_since internet outage_since outage_started_at outage_reason failure_reason; do
+				for field in link link_since internet internet_since outage_since outage_started_at outage_reason failure_reason; do
 					key=${scope}_${field}
 					printf '%s=%s\n' "${key}" "$(get_value "${key}")"
 				done
@@ -151,8 +157,8 @@ write_state() {
 
 write_checkpoint() {
 	write_state "${PERSISTENT_FILE}" 0 || return 1
+	mkdir -p "${HISTORY_FILE%/*}" "${WINDOW_FILE%/*}" || return 1
 	temporary=${HISTORY_FILE}.tmp.$$
-	mkdir -p "${HISTORY_FILE%/*}" || return 1
 	if [ -s "${LIVE_HISTORY_FILE}" ]; then
 		head -n "${HISTORY_LIMIT}" "${LIVE_HISTORY_FILE}" >"${temporary}" || return 1
 	else
@@ -160,6 +166,14 @@ write_checkpoint() {
 	fi
 	chmod 0600 "${temporary}"
 	mv "${temporary}" "${HISTORY_FILE}"
+	temporary=${WINDOW_FILE}.tmp.$$
+	if [ -s "${LIVE_WINDOW_FILE}" ]; then
+		head -n "${WINDOW_BUCKET_LIMIT}" "${LIVE_WINDOW_FILE}" >"${temporary}" || return 1
+	else
+		: >"${temporary}" || return 1
+	fi
+	chmod 0600 "${temporary}"
+	mv "${temporary}" "${WINDOW_FILE}"
 }
 
 percentage() {
@@ -190,11 +204,125 @@ append_history() {
 	rm -f "${temporary}"
 }
 
+update_window_bucket() {
+	bucket=$1
+	shift
+	temporary=${LIVE_WINDOW_FILE}.tmp.$$
+	trimmed=${LIVE_WINDOW_FILE}.trimmed.$$
+	found=0
+	if [ -s "${LIVE_WINDOW_FILE}" ]; then
+		while IFS="$(printf '\t')" read -r row_bucket row_observed row_online row_overall_outages row_wwan_link row_wwan_online row_wwan_outages row_ethwan_link row_ethwan_online row_ethwan_outages; do
+			if ! { is_uint "${row_bucket}" && is_uint "${row_observed}" && is_uint "${row_online}" && is_uint "${row_overall_outages}" && \
+				is_uint "${row_wwan_link}" && is_uint "${row_wwan_online}" && is_uint "${row_wwan_outages}" && \
+				is_uint "${row_ethwan_link}" && is_uint "${row_ethwan_online}" && is_uint "${row_ethwan_outages}"; }; then
+				continue
+			fi
+			if [ "${row_bucket}" -eq "${bucket}" ]; then
+				# Positional deltas: observed, overall online/outages, then link/online/outages per uplink.
+				row_observed=$((row_observed + $1))
+				row_online=$((row_online + $2))
+				row_overall_outages=$((row_overall_outages + $3))
+				row_wwan_link=$((row_wwan_link + $4))
+				row_wwan_online=$((row_wwan_online + $5))
+				row_wwan_outages=$((row_wwan_outages + $6))
+				row_ethwan_link=$((row_ethwan_link + $7))
+				row_ethwan_online=$((row_ethwan_online + $8))
+				row_ethwan_outages=$((row_ethwan_outages + $9))
+				found=1
+			fi
+			printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+				"${row_bucket}" "${row_observed}" "${row_online}" "${row_overall_outages}" \
+				"${row_wwan_link}" "${row_wwan_online}" "${row_wwan_outages}" \
+				"${row_ethwan_link}" "${row_ethwan_online}" "${row_ethwan_outages}"
+		done <"${LIVE_WINDOW_FILE}" >"${temporary}"
+	else
+		: >"${temporary}"
+	fi
+	if [ "${found}" -eq 0 ]; then
+		printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${bucket}" "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" >>"${temporary}"
+	fi
+	sort -nr "${temporary}" | head -n "${WINDOW_BUCKET_LIMIT}" >"${trimmed}" || return 1
+	mv "${trimmed}" "${LIVE_WINDOW_FILE}"
+	rm -f "${temporary}"
+}
+
+window_bucket_now() {
+	now_epoch=$(epoch_now)
+	[ "${now_epoch}" -ne 0 ] || return 1
+	printf '%s\n' "$((now_epoch / WINDOW_BUCKET_SECONDS * WINDOW_BUCKET_SECONDS))"
+}
+
+record_window_time() {
+	delta=$1
+	[ "${delta}" -gt 0 ] || return 0
+	bucket=$(window_bucket_now) || return 0
+	window_overall_online_delta=0
+	window_wwan_link_delta=0
+	window_wwan_online_delta=0
+	window_ethwan_link_delta=0
+	window_ethwan_online_delta=0
+	[ "$(get_value overall_internet)" -eq 0 ] || window_overall_online_delta=${delta}
+	[ "$(get_value wwan_link)" -eq 0 ] || window_wwan_link_delta=${delta}
+	[ "$(get_value wwan_internet)" -eq 0 ] || window_wwan_online_delta=${delta}
+	[ "$(get_value ethwan_link)" -eq 0 ] || window_ethwan_link_delta=${delta}
+	[ "$(get_value ethwan_internet)" -eq 0 ] || window_ethwan_online_delta=${delta}
+	update_window_bucket "${bucket}" "${delta}" "${window_overall_online_delta}" 0 "${window_wwan_link_delta}" "${window_wwan_online_delta}" 0 "${window_ethwan_link_delta}" "${window_ethwan_online_delta}" 0
+}
+
+record_window_outage() {
+	scope=$1
+	bucket=$(window_bucket_now) || return 0
+	case "${scope}" in
+	overall) update_window_bucket "${bucket}" 0 0 1 0 0 0 0 0 0 ;;
+	wwan) update_window_bucket "${bucket}" 0 0 0 0 0 1 0 0 0 ;;
+	ethwan) update_window_bucket "${bucket}" 0 0 0 0 0 0 0 0 1 ;;
+	esac
+}
+
+calculate_window_metrics() {
+	for scope in overall wwan ethwan; do
+		set_value "${scope}_window_denominator" 0
+		set_value "${scope}_window_online" 0
+		set_value "${scope}_window_outages" 0
+	done
+	current_bucket=$(window_bucket_now) || return 0
+	oldest_bucket=$((current_bucket - WINDOW_SECONDS + WINDOW_BUCKET_SECONDS))
+	[ -s "${LIVE_WINDOW_FILE}" ] || return 0
+	while IFS="$(printf '\t')" read -r row_bucket row_observed row_online row_overall_outages row_wwan_link row_wwan_online row_wwan_outages row_ethwan_link row_ethwan_online row_ethwan_outages; do
+		if ! is_uint "${row_bucket}" || [ "${row_bucket}" -lt "${oldest_bucket}" ] || [ "${row_bucket}" -gt "${current_bucket}" ]; then
+			continue
+		fi
+		if ! { is_uint "${row_observed}" && is_uint "${row_online}" && is_uint "${row_overall_outages}" && \
+			is_uint "${row_wwan_link}" && is_uint "${row_wwan_online}" && is_uint "${row_wwan_outages}" && \
+			is_uint "${row_ethwan_link}" && is_uint "${row_ethwan_online}" && is_uint "${row_ethwan_outages}"; }; then
+			continue
+		fi
+		overall_window_denominator=$((overall_window_denominator + row_observed))
+		overall_window_online=$((overall_window_online + row_online))
+		overall_window_outages=$((overall_window_outages + row_overall_outages))
+		wwan_window_denominator=$((wwan_window_denominator + row_wwan_link))
+		wwan_window_online=$((wwan_window_online + row_wwan_online))
+		wwan_window_outages=$((wwan_window_outages + row_wwan_outages))
+		ethwan_window_denominator=$((ethwan_window_denominator + row_ethwan_link))
+		ethwan_window_online=$((ethwan_window_online + row_ethwan_online))
+		ethwan_window_outages=$((ethwan_window_outages + row_ethwan_outages))
+	done <"${LIVE_WINDOW_FILE}"
+}
+
 write_status() {
 	temporary=${STATUS_FILE}.tmp.$$
+	generated_at=$(epoch_now)
+	probe_stale_after=$((interval * 2 + timeout))
+	probe_age=null
+	probe_stale=false
+	if [ "${last_probe_at}" -gt 0 ] && [ "${generated_at}" -ge "${last_probe_at}" ]; then
+		probe_age=$((generated_at - last_probe_at))
+		[ "${probe_age}" -le "${probe_stale_after}" ] || probe_stale=true
+	fi
+	calculate_window_metrics
 	{
-		printf '{"running":true,"period_started_at":%s,"observed_seconds":%s,"last_probe_at":%s,"scopes":{' \
-			"${period_started_at}" "${observed_seconds}" "${last_probe_at}"
+		printf '{"running":true,"generated_at":%s,"period_started_at":%s,"observed_seconds":%s,"last_probe_at":%s,"probe_age_seconds":%s,"probe_stale_after_seconds":%s,"probe_stale":%s,"rolling_window_seconds":%s,"scopes":{' \
+			"${generated_at}" "${period_started_at}" "${observed_seconds}" "${last_probe_at}" "${probe_age}" "${probe_stale_after}" "${probe_stale}" "${WINDOW_SECONDS}"
 		separator=''
 		for scope in overall wwan ethwan; do
 			link=$(get_value "${scope}_link")
@@ -204,14 +332,17 @@ write_status() {
 			disconnects=$(get_value "${scope}_disconnects")
 			reconnects=$(get_value "${scope}_reconnects")
 			link_since=$(get_value "${scope}_link_since")
+			internet_since=$(get_value "${scope}_internet_since")
 			outage_since=$(get_value "${scope}_outage_since")
 			last_disconnect_at=$(get_value "${scope}_last_disconnect_at")
 			last_reconnect_at=$(get_value "${scope}_last_reconnect_at")
 			last_outage_seconds=$(get_value "${scope}_last_outage_seconds")
 			failure_reason=$(get_value "${scope}_failure_reason")
 			current_link_seconds=0
+			current_internet_seconds=0
 			current_outage_seconds=0
 			[ "${link}" -eq 0 ] || current_link_seconds=$((last_mono - link_since))
+			[ "${internet}" -eq 0 ] || current_internet_seconds=$((last_mono - internet_since))
 			[ "${outage_since}" -eq 0 ] || current_outage_seconds=$((last_mono - outage_since))
 			if [ "${scope}" = overall ]; then
 				denominator=${observed_seconds}
@@ -221,8 +352,12 @@ write_status() {
 				basis=link_time
 			fi
 			if [ "${denominator}" -eq 0 ]; then percent=null; else percent=$(percentage "${internet_seconds}" "${denominator}"); fi
-			printf '%s"%s":{"link_up":%s,"internet_up":%s,"failure_reason":"%s","link_up_seconds":%s,"current_link_seconds":%s,"disconnects":%s,"reconnects":%s,"last_disconnect_at":%s,"last_reconnect_at":%s,"internet_up_seconds":%s,"internet_percent":%s,"percentage_basis":"%s","current_outage_seconds":%s,"last_outage_seconds":%s}' \
-				"${separator}" "${scope}" "${link}" "${internet}" "${failure_reason}" "${up_seconds}" "${current_link_seconds}" "${disconnects}" "${reconnects}" "${last_disconnect_at}" "${last_reconnect_at}" "${internet_seconds}" "${percent}" "${basis}" "${current_outage_seconds}" "${last_outage_seconds}"
+			window_denominator=$(get_value "${scope}_window_denominator")
+			window_online=$(get_value "${scope}_window_online")
+			window_outages=$(get_value "${scope}_window_outages")
+			if [ "${window_denominator}" -eq 0 ]; then window_percent=null; else window_percent=$(percentage "${window_online}" "${window_denominator}"); fi
+			printf '%s"%s":{"link_up":%s,"internet_up":%s,"failure_reason":"%s","link_up_seconds":%s,"current_link_seconds":%s,"current_internet_seconds":%s,"disconnects":%s,"reconnects":%s,"last_disconnect_at":%s,"last_reconnect_at":%s,"internet_up_seconds":%s,"internet_percent":%s,"percentage_basis":"%s","observed_24h_seconds":%s,"internet_24h_seconds":%s,"internet_24h_percent":%s,"outages_24h":%s,"current_outage_seconds":%s,"last_outage_seconds":%s}' \
+				"${separator}" "${scope}" "${link}" "${internet}" "${failure_reason}" "${up_seconds}" "${current_link_seconds}" "${current_internet_seconds}" "${disconnects}" "${reconnects}" "${last_disconnect_at}" "${last_reconnect_at}" "${internet_seconds}" "${percent}" "${basis}" "${window_denominator}" "${window_online}" "${window_percent}" "${window_outages}" "${current_outage_seconds}" "${last_outage_seconds}"
 			separator=','
 		done
 		printf '},"outages":['
@@ -231,8 +366,9 @@ write_status() {
 			while IFS="$(printf '\t')" read -r history_scope started_at ended_at duration reason; do
 				case "${history_scope}:${reason}" in *[!a-z0-9_:]*) continue ;; esac
 				is_uint "${started_at}" && is_uint "${ended_at}" && is_uint "${duration}" || continue
-				printf '%s{"scope":"%s","started_at":%s,"ended_at":%s,"duration_seconds":%s,"reason":"%s"}' \
-					"${separator}" "${history_scope}" "${started_at}" "${ended_at}" "${duration}" "${reason}"
+				if [ "${history_scope}" = overall ]; then service_impact=true; else service_impact=false; fi
+				printf '%s{"scope":"%s","service_impact":%s,"started_at":%s,"ended_at":%s,"duration_seconds":%s,"reason":"%s"}' \
+					"${separator}" "${history_scope}" "${service_impact}" "${started_at}" "${ended_at}" "${duration}" "${reason}"
 				separator=','
 			done <"${LIVE_HISTORY_FILE}"
 		fi
@@ -318,13 +454,16 @@ set_internet() {
 	[ "${old_state}" -ne "${new_state}" ] || return 0
 	set_value "${scope}_internet" "${new_state}"
 	if [ "${new_state}" -eq 0 ]; then
+		set_value "${scope}_internet_since" 0
 		internet_ever=$(get_value "${scope}_internet_ever")
 		if [ "${internet_ever}" -eq 1 ]; then
 			set_value "${scope}_outage_since" "${last_mono}"
 			set_value "${scope}_outage_started_at" "$(epoch_now)"
 			set_value "${scope}_outage_reason" "${reason}"
+			record_window_outage "${scope}" || log 'unable to record rolling outage count'
 		fi
 	else
+		set_value "${scope}_internet_since" "${last_mono}"
 		set_value "${scope}_internet_ever" 1
 		outage_since=$(get_value "${scope}_outage_since")
 		if [ "${outage_since}" -gt 0 ]; then
@@ -475,6 +614,7 @@ accumulate_to() {
 	now=$1
 	delta=$((now - last_mono))
 	[ "${delta}" -ge 0 ] || delta=0
+	record_window_time "${delta}" || log 'unable to update rolling connectivity window'
 	observed_seconds=$((observed_seconds + delta))
 	for scope in overall wwan ethwan; do
 		link=$(get_value "${scope}_link")
@@ -506,6 +646,7 @@ reset_state() {
 		set_value "${scope}_last_outage_seconds" 0
 	done
 	: >"${LIVE_HISTORY_FILE}"
+	: >"${LIVE_WINDOW_FILE}"
 	checkpoint_mono=${last_mono}
 	rm -f "${RESET_FILE}"
 	write_checkpoint || log 'unable to persist reset statistics'
@@ -524,7 +665,7 @@ shutdown_monitor() {
 
 run_monitor() {
 	umask 077
-	mkdir -p "${RUNTIME_DIR}" "${EVENT_DIR}" "${PERSISTENT_FILE%/*}" "${HISTORY_FILE%/*}" || exit 1
+	mkdir -p "${RUNTIME_DIR}" "${EVENT_DIR}" "${PERSISTENT_FILE%/*}" "${HISTORY_FILE%/*}" "${WINDOW_FILE%/*}" || exit 1
 	printf '%s\n' "$$" >"${PID_FILE}"
 	trap 'touch "${RESET_FILE}"' USR1
 	trap 'shutdown_monitor' TERM INT
@@ -544,6 +685,7 @@ run_monitor() {
 	fi
 	if [ "${same_boot}" -eq 0 ]; then
 		if [ -s "${HISTORY_FILE}" ]; then head -n "${HISTORY_LIMIT}" "${HISTORY_FILE}" >"${LIVE_HISTORY_FILE}"; else : >"${LIVE_HISTORY_FILE}"; fi
+		if [ -s "${WINDOW_FILE}" ]; then head -n "${WINDOW_BUCKET_LIMIT}" "${WINDOW_FILE}" >"${LIVE_WINDOW_FILE}"; else : >"${LIVE_WINDOW_FILE}"; fi
 	fi
 	boot_id=${current_boot_id}
 	now=$(monotonic_now)

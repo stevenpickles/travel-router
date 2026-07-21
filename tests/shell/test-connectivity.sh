@@ -103,13 +103,17 @@ TR_CONNECTIVITY_MAX_LOOPS=4 \
 status=$(TR_CONNECTIVITY_RUNTIME_DIR="${runtime_dir}" "${utility}" status)
 assert_contains "${status}" '"running":true' 'monitor status'
 assert_contains "${status}" '"observed_seconds":40' 'router-on denominator'
-assert_contains "${status}" '"overall":{"link_up":1,"internet_up":1,"failure_reason":"none","link_up_seconds":20,"current_link_seconds":10,"disconnects":1,"reconnects":1,"last_disconnect_at":1700000020,"last_reconnect_at":1700000030' 'overall transition and current-session metrics'
+assert_contains "${status}" '"probe_age_seconds":0,"probe_stale_after_seconds":21,"probe_stale":false,"rolling_window_seconds":86400' 'probe freshness contract'
+assert_contains "${status}" '"overall":{"link_up":1,"internet_up":1,"failure_reason":"none","link_up_seconds":20,"current_link_seconds":10,"current_internet_seconds":10,"disconnects":1,"reconnects":1,"last_disconnect_at":1700000020,"last_reconnect_at":1700000030' 'overall transition and current-session metrics'
 assert_contains "${status}" '"internet_up_seconds":20,"internet_percent":50.00,"percentage_basis":"router_time"' 'overall router-time availability'
-assert_contains "${status}" '"wwan":{"link_up":1,"internet_up":1,"failure_reason":"none","link_up_seconds":20,"current_link_seconds":10' 'Wi-Fi current-session metrics'
+assert_contains "${status}" '"observed_24h_seconds":40,"internet_24h_seconds":20,"internet_24h_percent":50.00,"outages_24h":1' 'overall rolling service-impact metrics'
+assert_contains "${status}" '"wwan":{"link_up":1,"internet_up":1,"failure_reason":"none","link_up_seconds":20,"current_link_seconds":10,"current_internet_seconds":10' 'Wi-Fi current-session metrics'
 assert_contains "${status}" '"internet_up_seconds":20,"internet_percent":100.00,"percentage_basis":"link_time"' 'Wi-Fi link-time availability'
-assert_contains "${status}" '"ethwan":{"link_up":0,"internet_up":0,"failure_reason":"link_down","link_up_seconds":0,"current_link_seconds":0' 'inactive Ethernet state'
+assert_contains "${status}" '"observed_24h_seconds":20,"internet_24h_seconds":20,"internet_24h_percent":100.00,"outages_24h":1' 'Wi-Fi rolling link-time metrics'
+assert_contains "${status}" '"ethwan":{"link_up":0,"internet_up":0,"failure_reason":"link_down","link_up_seconds":0,"current_link_seconds":0,"current_internet_seconds":0' 'inactive Ethernet state'
 assert_contains "${status}" '"internet_percent":null,"percentage_basis":"link_time"' 'never-linked Ethernet percentage'
-assert_contains "${status}" '"outages":[{"scope":"overall","started_at":1700000020,"ended_at":1700000030,"duration_seconds":10,"reason":"link_down"},{"scope":"wwan","started_at":1700000020,"ended_at":1700000030,"duration_seconds":10,"reason":"link_down"}]' 'recent outage history'
+assert_contains "${status}" '"internet_24h_percent":null,"outages_24h":0' 'never-linked Ethernet rolling percentage'
+assert_contains "${status}" '"outages":[{"scope":"overall","service_impact":true,"started_at":1700000020,"ended_at":1700000030,"duration_seconds":10,"reason":"link_down"},{"scope":"wwan","service_impact":false,"started_at":1700000020,"ended_at":1700000030,"duration_seconds":10,"reason":"link_down"}]' 'outage service-impact classification'
 
 TR_CONNECTIVITY_RUNTIME_DIR="${runtime_dir}" "${utility}" event invalid ifup
 [[ -z $(find "${runtime_dir}/events" -type f -print -quit) ]] || fail 'invalid interface event was queued'
@@ -120,12 +124,14 @@ find "${runtime_dir}/events" -type f -delete
 grep -Fq 'observed_seconds=40' "${state_file}" || fail 'shutdown checkpoint is missing accumulated time'
 grep -Fq 'wwan_disconnects=1' "${state_file}" || fail 'shutdown checkpoint is missing disconnect count'
 grep -Fq $'overall\t1700000020\t1700000030\t10\tlink_down' "${state_file%/*}/connectivity.history" || fail 'shutdown checkpoint is missing outage history'
+grep -Fq $'1699999200\t40\t20\t1\t20\t20\t1\t0\t0\t0' "${state_file%/*}/connectivity.window" || fail 'shutdown checkpoint is missing rolling metrics'
 
 PATH="${mock_bin}:${PATH}" MOCK_STATE_DIR="${tmp_dir}" TR_CONNECTIVITY_RUNTIME_DIR="${runtime_dir}" \
 TR_CONNECTIVITY_STATE_FILE="${state_file}" TR_CONNECTIVITY_BOOT_ID_FILE="${tmp_dir}/boot_id" \
 TR_CONNECTIVITY_UPTIME_FILE="${tmp_dir}/uptime" TR_CONNECTIVITY_MAX_LOOPS=1 "${utility}" run
 restart_status=$(TR_CONNECTIVITY_RUNTIME_DIR="${runtime_dir}" "${utility}" status)
 assert_contains "${restart_status}" '"current_link_seconds":10' 'current connection duration after service restart'
+assert_contains "${restart_status}" '"current_internet_seconds":10' 'verified connection duration after service restart'
 assert_contains "${restart_status}" '"observed_seconds":40' 'service restart must not double-count router time'
 
 dns_runtime=${tmp_dir}/dns-failure-run
@@ -185,12 +191,31 @@ mkdir -p "${bounded_runtime}" "${bounded_state%/*}"
 for index in $(seq 1 25); do
 	printf 'wwan\t%s\t%s\t1\tweb_failed\n' "$((1700000000 + index))" "$((1700000001 + index))"
 done >"${bounded_state%/*}/connectivity.history"
+for index in $(seq 0 99); do
+	printf '%s\t1\t1\t0\t1\t1\t0\t0\t0\t0\n' "$((1700100000 - index * 900))"
+done >"${bounded_state%/*}/connectivity.window"
 printf '10.00 0.00\n' >"${tmp_dir}/uptime"
 printf '0\n' >"${tmp_dir}/phase"
 PATH="${mock_bin}:${PATH}" MOCK_STATE_DIR="${tmp_dir}" TR_CONNECTIVITY_RUNTIME_DIR="${bounded_runtime}" \
 TR_CONNECTIVITY_STATE_FILE="${bounded_state}" TR_CONNECTIVITY_BOOT_ID_FILE="${tmp_dir}/boot_id" \
 TR_CONNECTIVITY_UPTIME_FILE="${tmp_dir}/uptime" TR_CONNECTIVITY_MAX_LOOPS=1 "${utility}" run
 assert_eq 20 "$(wc -l <"${bounded_state%/*}/connectivity.history")" 'persistent outage history limit'
+assert_eq 96 "$(wc -l <"${bounded_state%/*}/connectivity.window")" 'persistent rolling bucket limit'
+
+window_runtime=${tmp_dir}/rolling-window-run
+window_state=${tmp_dir}/rolling-window-state/connectivity.state
+mkdir -p "${window_runtime}" "${window_state%/*}"
+printf '%s\n' \
+	$'1699999200\t100\t90\t2\t80\t70\t3\t0\t0\t0' \
+	$'1699912800\t1000\t0\t9\t1000\t0\t9\t0\t0\t0' >"${window_state%/*}/connectivity.window"
+printf '10.00 0.00\n' >"${tmp_dir}/uptime"
+printf '0\n' >"${tmp_dir}/phase"
+PATH="${mock_bin}:${PATH}" MOCK_STATE_DIR="${tmp_dir}" TR_CONNECTIVITY_RUNTIME_DIR="${window_runtime}" \
+TR_CONNECTIVITY_STATE_FILE="${window_state}" TR_CONNECTIVITY_BOOT_ID_FILE="${tmp_dir}/boot_id" \
+TR_CONNECTIVITY_UPTIME_FILE="${tmp_dir}/uptime" TR_CONNECTIVITY_MAX_LOOPS=1 "${utility}" run
+window_status=$(TR_CONNECTIVITY_RUNTIME_DIR="${window_runtime}" "${utility}" status)
+assert_contains "${window_status}" '"observed_24h_seconds":110,"internet_24h_seconds":90,"internet_24h_percent":81.81,"outages_24h":2' 'rolling window excludes expired router samples'
+assert_contains "${window_status}" '"observed_24h_seconds":80,"internet_24h_seconds":70,"internet_24h_percent":87.50,"outages_24h":3' 'rolling window excludes expired uplink samples'
 
 reset_runtime=${tmp_dir}/reset-run
 reset_state=${tmp_dir}/reset-state/connectivity.state
@@ -202,6 +227,7 @@ printf '%s\n' \
 	'ethwan_ever=0' 'ethwan_up_seconds=0' 'ethwan_disconnects=0' 'ethwan_reconnects=0' 'ethwan_internet_seconds=0' >"${reset_state}"
 touch "${reset_runtime}/reset.request"
 printf 'overall\t1700000001\t1700000002\t1\tweb_failed\n' >"${reset_state%/*}/connectivity.history"
+printf '1699999200\t90\t70\t3\t80\t70\t3\t0\t0\t0\n' >"${reset_state%/*}/connectivity.window"
 printf '10.00 0.00\n' >"${tmp_dir}/uptime"
 printf '0\n' >"${tmp_dir}/phase"
 PATH="${mock_bin}:${PATH}" MOCK_STATE_DIR="${tmp_dir}" TR_CONNECTIVITY_RUNTIME_DIR="${reset_runtime}" \
@@ -212,5 +238,6 @@ assert_contains "${reset_status}" '"observed_seconds":0' 'reset denominator'
 assert_contains "${reset_status}" '"disconnects":0,"reconnects":0' 'reset event counts'
 assert_contains "${reset_status}" '"outages":[]' 'reset outage history response'
 [[ ! -s "${reset_state%/*}/connectivity.history" ]] || fail 'reset did not clear persistent outage history'
+[[ ! -s "${reset_state%/*}/connectivity.window" ]] || fail 'reset did not clear persistent rolling metrics'
 
 printf '%s\n' 'PASS: connectivity monitoring, probing, event counts, and persistence'

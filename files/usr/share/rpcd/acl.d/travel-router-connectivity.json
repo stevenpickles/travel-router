@@ -1,0 +1,15 @@
+{
+	"travel-router-connectivity": {
+		"description": "Grant access to travel router connectivity statistics",
+		"read": {
+			"file": {
+				"/usr/sbin/travel-router-connectivity status": [ "exec" ]
+			}
+		},
+		"write": {
+			"file": {
+				"/usr/sbin/travel-router-connectivity reset": [ "exec" ]
+			}
+		}
+	}
+}

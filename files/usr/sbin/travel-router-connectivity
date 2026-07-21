@@ -1,0 +1,1106 @@
+#!/bin/sh
+set -u
+
+# State fields are deliberately accessed through fixed-key helper functions.
+# shellcheck disable=SC2034,SC2154
+RUNTIME_DIR=${TR_CONNECTIVITY_RUNTIME_DIR:-/var/run/travel-router-connectivity}
+PERSISTENT_FILE=${TR_CONNECTIVITY_STATE_FILE:-/etc/travel-router/connectivity.state}
+STATUS_FILE=${RUNTIME_DIR}/status.json
+LIVE_FILE=${RUNTIME_DIR}/live.state
+LIVE_HISTORY_FILE=${RUNTIME_DIR}/history.tsv
+LIVE_WINDOW_FILE=${RUNTIME_DIR}/window.tsv
+LIVE_ROUTE_FILE=${RUNTIME_DIR}/routes.tsv
+PID_FILE=${RUNTIME_DIR}/monitor.pid
+RESET_FILE=${RUNTIME_DIR}/reset.request
+EVENT_DIR=${RUNTIME_DIR}/events
+BOOT_ID_FILE=${TR_CONNECTIVITY_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}
+UPTIME_FILE=${TR_CONNECTIVITY_UPTIME_FILE:-/proc/uptime}
+MAX_LOOPS=${TR_CONNECTIVITY_MAX_LOOPS:-0}
+HISTORY_FILE=${TR_CONNECTIVITY_HISTORY_FILE:-${PERSISTENT_FILE%/*}/connectivity.history}
+WINDOW_FILE=${TR_CONNECTIVITY_WINDOW_FILE:-${PERSISTENT_FILE%/*}/connectivity.window}
+ROUTE_FILE=${TR_CONNECTIVITY_ROUTE_FILE:-${PERSISTENT_FILE%/*}/connectivity.routes}
+HISTORY_LIMIT=20
+ROUTE_LIMIT=20
+WINDOW_SECONDS=86400
+WINDOW_BUCKET_SECONDS=900
+WINDOW_BUCKET_LIMIT=96
+MIN_COVERAGE_SECONDS=3600
+DEFAULT_WEB_PROBES='204|-|http://connectivitycheck.gstatic.com/generate_204 200|Microsoft~Connect~Test|http://www.msftconnecttest.com/connecttest.txt 200|success|http://detectportal.firefox.com/success.txt'
+DEFAULT_IP_PROBES='1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4'
+MAX_WEB_PROBES=5
+MAX_IP_PROBES=8
+
+usage() {
+	cat <<'EOF'
+Usage:
+  travel-router-connectivity status
+  travel-router-connectivity reset
+  travel-router-connectivity run
+EOF
+}
+
+log() {
+	logger -t travel-router-connectivity -- "$*" 2>/dev/null || true
+}
+
+is_uint() {
+	case "${1:-}" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac
+}
+
+monotonic_now() {
+	value=0
+	if [ -r "${UPTIME_FILE}" ]; then
+		IFS='. ' read -r value _ <"${UPTIME_FILE}" || value=0
+	fi
+	is_uint "${value}" || value=0
+	printf '%s\n' "${value}"
+}
+
+epoch_now() {
+	value=0
+	value=$(date +%s 2>/dev/null) || value=0
+	is_uint "${value}" || value=0
+	[ "${value}" -ge 1609459200 ] 2>/dev/null || value=0
+	printf '%s\n' "${value}"
+}
+
+get_value() {
+	eval "printf '%s' \"\${$1}\""
+}
+
+set_value() {
+	eval "$1=\$2"
+}
+
+add_value() {
+	key=$1
+	amount=$2
+	current=$(get_value "${key}")
+	set_value "${key}" "$((current + amount))"
+}
+
+initialize_state() {
+	period_started_at=0
+	observed_seconds=0
+	last_probe_at=0
+	last_mono=0
+	checkpoint_mono=0
+	boot_id=''
+	active_uplink=none
+	active_device=''
+	route_initialized=0
+	route_changes=0
+	last_route_change_at=0
+	active_internet=false
+	backup_uplink=none
+	backup_internet=false
+	online_uplinks=0
+	redundancy_verified=false
+	for scope in overall wwan ethwan; do
+		set_value "${scope}_link" 0
+		set_value "${scope}_ever" 0
+		set_value "${scope}_link_since" 0
+		set_value "${scope}_up_seconds" 0
+		set_value "${scope}_disconnects" 0
+		set_value "${scope}_reconnects" 0
+		set_value "${scope}_internet" 0
+		set_value "${scope}_internet_since" 0
+		set_value "${scope}_internet_ever" 0
+		set_value "${scope}_outage_since" 0
+		set_value "${scope}_outage_started_at" 0
+		set_value "${scope}_outage_reason" none
+		set_value "${scope}_internet_seconds" 0
+		set_value "${scope}_last_disconnect_at" 0
+		set_value "${scope}_last_reconnect_at" 0
+		set_value "${scope}_last_outage_seconds" 0
+		set_value "${scope}_failure_reason" not_checked
+		set_value "${scope}_web_successes" 0
+		set_value "${scope}_web_total" 0
+		set_value "${scope}_ip_successes" 0
+		set_value "${scope}_ip_total" 0
+	done
+}
+
+load_state() {
+	state_file=$1
+	[ -s "${state_file}" ] || return 1
+	while IFS='=' read -r key value; do
+		case "${key}" in
+		boot_id)
+			case "${value}" in *[!A-Fa-f0-9-]*|'') continue ;; esac
+			boot_id=${value}
+			;;
+		period_started_at|observed_seconds|last_probe_at|last_mono|checkpoint_mono|route_initialized|route_changes|last_route_change_at|\
+		overall_link|overall_ever|overall_link_since|overall_up_seconds|overall_disconnects|overall_reconnects|overall_internet|overall_internet_since|overall_internet_ever|overall_outage_since|overall_outage_started_at|overall_internet_seconds|overall_last_disconnect_at|overall_last_reconnect_at|overall_last_outage_seconds|\
+		wwan_link|wwan_ever|wwan_link_since|wwan_up_seconds|wwan_disconnects|wwan_reconnects|wwan_internet|wwan_internet_since|wwan_internet_ever|wwan_outage_since|wwan_outage_started_at|wwan_internet_seconds|wwan_last_disconnect_at|wwan_last_reconnect_at|wwan_last_outage_seconds|\
+		ethwan_link|ethwan_ever|ethwan_link_since|ethwan_up_seconds|ethwan_disconnects|ethwan_reconnects|ethwan_internet|ethwan_internet_since|ethwan_internet_ever|ethwan_outage_since|ethwan_outage_started_at|ethwan_internet_seconds|ethwan_last_disconnect_at|ethwan_last_reconnect_at|ethwan_last_outage_seconds)
+			is_uint "${value}" || continue
+			set_value "${key}" "${value}"
+			;;
+		active_uplink)
+			case "${value}" in none|wwan|ethwan|other) active_uplink=${value} ;; esac
+			;;
+		active_device)
+			case "${value}" in *[!A-Za-z0-9_.:-]*) continue ;; *) active_device=${value} ;; esac
+			;;
+		overall_failure_reason|overall_outage_reason|wwan_failure_reason|wwan_outage_reason|ethwan_failure_reason|ethwan_outage_reason)
+			case "${value}" in ''|*[!a-z0-9_]*) continue ;; esac
+			set_value "${key}" "${value}"
+			;;
+		esac
+	done <"${state_file}"
+}
+
+write_state() {
+	destination=$1
+	include_runtime=$2
+	directory=${destination%/*}
+	mkdir -p "${directory}" || return 1
+	temporary=${destination}.tmp.$$
+	{
+		printf 'period_started_at=%s\n' "${period_started_at}"
+		printf 'observed_seconds=%s\n' "${observed_seconds}"
+		printf 'last_probe_at=%s\n' "${last_probe_at}"
+		printf 'route_changes=%s\n' "${route_changes}"
+		printf 'last_route_change_at=%s\n' "${last_route_change_at}"
+		for scope in overall wwan ethwan; do
+			for field in ever up_seconds disconnects reconnects internet_ever internet_seconds last_disconnect_at last_reconnect_at last_outage_seconds; do
+				key=${scope}_${field}
+				printf '%s=%s\n' "${key}" "$(get_value "${key}")"
+			done
+		done
+		if [ "${include_runtime}" -eq 1 ]; then
+			printf 'boot_id=%s\n' "${boot_id}"
+			printf 'last_mono=%s\n' "${last_mono}"
+			printf 'checkpoint_mono=%s\n' "${checkpoint_mono}"
+			printf 'route_initialized=%s\n' "${route_initialized}"
+			printf 'active_uplink=%s\n' "${active_uplink}"
+			printf 'active_device=%s\n' "${active_device}"
+			for scope in overall wwan ethwan; do
+				for field in link link_since internet internet_since outage_since outage_started_at outage_reason failure_reason; do
+					key=${scope}_${field}
+					printf '%s=%s\n' "${key}" "$(get_value "${key}")"
+				done
+			done
+		fi
+	} >"${temporary}" || return 1
+	chmod 0600 "${temporary}"
+	mv "${temporary}" "${destination}"
+}
+
+write_checkpoint() {
+	write_state "${PERSISTENT_FILE}" 0 || return 1
+	mkdir -p "${HISTORY_FILE%/*}" "${WINDOW_FILE%/*}" "${ROUTE_FILE%/*}" || return 1
+	temporary=${HISTORY_FILE}.tmp.$$
+	if [ -s "${LIVE_HISTORY_FILE}" ]; then
+		head -n "${HISTORY_LIMIT}" "${LIVE_HISTORY_FILE}" >"${temporary}" || return 1
+	else
+		: >"${temporary}" || return 1
+	fi
+	chmod 0600 "${temporary}"
+	mv "${temporary}" "${HISTORY_FILE}"
+	temporary=${WINDOW_FILE}.tmp.$$
+	if [ -s "${LIVE_WINDOW_FILE}" ]; then
+		head -n "${WINDOW_BUCKET_LIMIT}" "${LIVE_WINDOW_FILE}" >"${temporary}" || return 1
+	else
+		: >"${temporary}" || return 1
+	fi
+	chmod 0600 "${temporary}"
+	mv "${temporary}" "${WINDOW_FILE}"
+	temporary=${ROUTE_FILE}.tmp.$$
+	if [ -s "${LIVE_ROUTE_FILE}" ]; then
+		head -n "${ROUTE_LIMIT}" "${LIVE_ROUTE_FILE}" >"${temporary}" || return 1
+	else
+		: >"${temporary}" || return 1
+	fi
+	chmod 0600 "${temporary}"
+	mv "${temporary}" "${ROUTE_FILE}"
+}
+
+percentage() {
+	numerator=$1
+	denominator=$2
+	if [ "${denominator}" -eq 0 ]; then
+		printf '0.00'
+	else
+		hundredths=$((numerator * 10000 / denominator))
+		printf '%s.%02d' "$((hundredths / 100))" "$((hundredths % 100))"
+	fi
+}
+
+append_history() {
+	scope=$1
+	started_at=$2
+	ended_at=$3
+	duration=$4
+	reason=$5
+	temporary=${LIVE_HISTORY_FILE}.tmp.$$
+	trimmed=${LIVE_HISTORY_FILE}.trimmed.$$
+	{
+		printf '%s\t%s\t%s\t%s\t%s\n' "${scope}" "${started_at}" "${ended_at}" "${duration}" "${reason}"
+		[ ! -s "${LIVE_HISTORY_FILE}" ] || cat "${LIVE_HISTORY_FILE}"
+	} >"${temporary}" || return 1
+	head -n "${HISTORY_LIMIT}" "${temporary}" >"${trimmed}" || return 1
+	mv "${trimmed}" "${LIVE_HISTORY_FILE}"
+	rm -f "${temporary}"
+}
+
+append_route_change() {
+	changed_at=$1
+	from_uplink=$2
+	to_uplink=$3
+	temporary=${LIVE_ROUTE_FILE}.tmp.$$
+	trimmed=${LIVE_ROUTE_FILE}.trimmed.$$
+	{
+		printf '%s\t%s\t%s\n' "${changed_at}" "${from_uplink}" "${to_uplink}"
+		[ ! -s "${LIVE_ROUTE_FILE}" ] || cat "${LIVE_ROUTE_FILE}"
+	} >"${temporary}" || return 1
+	head -n "${ROUTE_LIMIT}" "${temporary}" >"${trimmed}" || return 1
+	mv "${trimmed}" "${LIVE_ROUTE_FILE}"
+	rm -f "${temporary}"
+}
+
+update_window_bucket() {
+	bucket=$1
+	shift
+	temporary=${LIVE_WINDOW_FILE}.tmp.$$
+	trimmed=${LIVE_WINDOW_FILE}.trimmed.$$
+	found=0
+	if [ -s "${LIVE_WINDOW_FILE}" ]; then
+		while IFS="$(printf '\t')" read -r row_bucket row_observed row_online row_overall_outages row_wwan_link row_wwan_online row_wwan_outages row_ethwan_link row_ethwan_online row_ethwan_outages; do
+			if ! { is_uint "${row_bucket}" && is_uint "${row_observed}" && is_uint "${row_online}" && is_uint "${row_overall_outages}" && \
+				is_uint "${row_wwan_link}" && is_uint "${row_wwan_online}" && is_uint "${row_wwan_outages}" && \
+				is_uint "${row_ethwan_link}" && is_uint "${row_ethwan_online}" && is_uint "${row_ethwan_outages}"; }; then
+				continue
+			fi
+			if [ "${row_bucket}" -eq "${bucket}" ]; then
+				# Positional deltas: observed, overall online/outages, then link/online/outages per uplink.
+				row_observed=$((row_observed + $1))
+				row_online=$((row_online + $2))
+				row_overall_outages=$((row_overall_outages + $3))
+				row_wwan_link=$((row_wwan_link + $4))
+				row_wwan_online=$((row_wwan_online + $5))
+				row_wwan_outages=$((row_wwan_outages + $6))
+				row_ethwan_link=$((row_ethwan_link + $7))
+				row_ethwan_online=$((row_ethwan_online + $8))
+				row_ethwan_outages=$((row_ethwan_outages + $9))
+				found=1
+			fi
+			printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+				"${row_bucket}" "${row_observed}" "${row_online}" "${row_overall_outages}" \
+				"${row_wwan_link}" "${row_wwan_online}" "${row_wwan_outages}" \
+				"${row_ethwan_link}" "${row_ethwan_online}" "${row_ethwan_outages}"
+		done <"${LIVE_WINDOW_FILE}" >"${temporary}"
+	else
+		: >"${temporary}"
+	fi
+	if [ "${found}" -eq 0 ]; then
+		printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${bucket}" "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" >>"${temporary}"
+	fi
+	sort -nr "${temporary}" | head -n "${WINDOW_BUCKET_LIMIT}" >"${trimmed}" || return 1
+	mv "${trimmed}" "${LIVE_WINDOW_FILE}"
+	rm -f "${temporary}"
+}
+
+window_bucket_now() {
+	now_epoch=$(epoch_now)
+	[ "${now_epoch}" -ne 0 ] || return 1
+	printf '%s\n' "$((now_epoch / WINDOW_BUCKET_SECONDS * WINDOW_BUCKET_SECONDS))"
+}
+
+record_window_time() {
+	delta=$1
+	[ "${delta}" -gt 0 ] || return 0
+	bucket=$(window_bucket_now) || return 0
+	window_overall_online_delta=0
+	window_wwan_link_delta=0
+	window_wwan_online_delta=0
+	window_ethwan_link_delta=0
+	window_ethwan_online_delta=0
+	[ "$(get_value overall_internet)" -eq 0 ] || window_overall_online_delta=${delta}
+	[ "$(get_value wwan_link)" -eq 0 ] || window_wwan_link_delta=${delta}
+	[ "$(get_value wwan_internet)" -eq 0 ] || window_wwan_online_delta=${delta}
+	[ "$(get_value ethwan_link)" -eq 0 ] || window_ethwan_link_delta=${delta}
+	[ "$(get_value ethwan_internet)" -eq 0 ] || window_ethwan_online_delta=${delta}
+	update_window_bucket "${bucket}" "${delta}" "${window_overall_online_delta}" 0 "${window_wwan_link_delta}" "${window_wwan_online_delta}" 0 "${window_ethwan_link_delta}" "${window_ethwan_online_delta}" 0
+}
+
+record_window_outage() {
+	scope=$1
+	bucket=$(window_bucket_now) || return 0
+	case "${scope}" in
+	overall) update_window_bucket "${bucket}" 0 0 1 0 0 0 0 0 0 ;;
+	wwan) update_window_bucket "${bucket}" 0 0 0 0 0 1 0 0 0 ;;
+	ethwan) update_window_bucket "${bucket}" 0 0 0 0 0 0 0 0 1 ;;
+	esac
+}
+
+calculate_window_metrics() {
+	for scope in overall wwan ethwan; do
+		set_value "${scope}_window_denominator" 0
+		set_value "${scope}_window_online" 0
+		set_value "${scope}_window_outages" 0
+	done
+	current_bucket=0
+	oldest_bucket=0
+	current_bucket=$(window_bucket_now) || return 0
+	oldest_bucket=$((current_bucket - WINDOW_SECONDS + WINDOW_BUCKET_SECONDS))
+	[ -s "${LIVE_WINDOW_FILE}" ] || return 0
+	while IFS="$(printf '\t')" read -r row_bucket row_observed row_online row_overall_outages row_wwan_link row_wwan_online row_wwan_outages row_ethwan_link row_ethwan_online row_ethwan_outages; do
+		if ! is_uint "${row_bucket}" || [ "${row_bucket}" -lt "${oldest_bucket}" ] || [ "${row_bucket}" -gt "${current_bucket}" ]; then
+			continue
+		fi
+		if ! { is_uint "${row_observed}" && is_uint "${row_online}" && is_uint "${row_overall_outages}" && \
+			is_uint "${row_wwan_link}" && is_uint "${row_wwan_online}" && is_uint "${row_wwan_outages}" && \
+			is_uint "${row_ethwan_link}" && is_uint "${row_ethwan_online}" && is_uint "${row_ethwan_outages}"; }; then
+			continue
+		fi
+		overall_window_denominator=$((overall_window_denominator + row_observed))
+		overall_window_online=$((overall_window_online + row_online))
+		overall_window_outages=$((overall_window_outages + row_overall_outages))
+		wwan_window_denominator=$((wwan_window_denominator + row_wwan_link))
+		wwan_window_online=$((wwan_window_online + row_wwan_online))
+		wwan_window_outages=$((wwan_window_outages + row_wwan_outages))
+		ethwan_window_denominator=$((ethwan_window_denominator + row_ethwan_link))
+		ethwan_window_online=$((ethwan_window_online + row_ethwan_online))
+		ethwan_window_outages=$((ethwan_window_outages + row_ethwan_outages))
+	done <"${LIVE_WINDOW_FILE}"
+}
+
+write_timeline_json() {
+	separator=''
+	[ "${current_bucket}" -gt 0 ] || return 0
+	[ -s "${LIVE_WINDOW_FILE}" ] || return 0
+	sort -n "${LIVE_WINDOW_FILE}" | while IFS="$(printf '\t')" read -r row_bucket row_observed row_online row_overall_outages row_wwan_link row_wwan_online row_wwan_outages row_ethwan_link row_ethwan_online row_ethwan_outages; do
+		if ! is_uint "${row_bucket}" || [ "${row_bucket}" -lt "${oldest_bucket}" ] || [ "${row_bucket}" -gt "${current_bucket}" ]; then
+			continue
+		fi
+		if ! { is_uint "${row_observed}" && is_uint "${row_online}" && is_uint "${row_overall_outages}" && \
+			is_uint "${row_wwan_link}" && is_uint "${row_wwan_online}" && is_uint "${row_wwan_outages}" && \
+			is_uint "${row_ethwan_link}" && is_uint "${row_ethwan_online}" && is_uint "${row_ethwan_outages}"; }; then
+			continue
+		fi
+		printf '%s{"started_at":%s,"observed_seconds":%s,"internet_seconds":%s,"outages":%s,"wwan":{"link_seconds":%s,"internet_seconds":%s,"outages":%s},"ethwan":{"link_seconds":%s,"internet_seconds":%s,"outages":%s}}' \
+			"${separator}" "${row_bucket}" "${row_observed}" "${row_online}" "${row_overall_outages}" \
+			"${row_wwan_link}" "${row_wwan_online}" "${row_wwan_outages}" \
+			"${row_ethwan_link}" "${row_ethwan_online}" "${row_ethwan_outages}"
+		separator=','
+	done
+}
+
+write_route_changes_json() {
+	separator=''
+	[ -s "${LIVE_ROUTE_FILE}" ] || return 0
+	while IFS="$(printf '\t')" read -r changed_at from_uplink to_uplink; do
+		is_uint "${changed_at}" || continue
+		case "${from_uplink}:${to_uplink}" in
+		none:none|none:wwan|none:ethwan|none:other|wwan:none|wwan:ethwan|wwan:other|ethwan:none|ethwan:wwan|ethwan:other|other:none|other:wwan|other:ethwan) ;;
+		*) continue ;;
+		esac
+		printf '%s{"changed_at":%s,"from":"%s","to":"%s"}' "${separator}" "${changed_at}" "${from_uplink}" "${to_uplink}"
+		separator=','
+	done <"${LIVE_ROUTE_FILE}"
+}
+
+write_status() {
+	temporary=${STATUS_FILE}.tmp.$$
+	generated_at=$(epoch_now)
+	probe_stale_after=$((interval * 2 + timeout))
+	probe_age=null
+	probe_stale=false
+	if [ "${last_probe_at}" -gt 0 ] && [ "${generated_at}" -ge "${last_probe_at}" ]; then
+		probe_age=$((generated_at - last_probe_at))
+		[ "${probe_age}" -le "${probe_stale_after}" ] || probe_stale=true
+	fi
+	calculate_window_metrics
+	coverage_seconds=${overall_window_denominator}
+	[ "${coverage_seconds}" -le "${WINDOW_SECONDS}" ] || coverage_seconds=${WINDOW_SECONDS}
+	coverage_percent=$(percentage "${coverage_seconds}" "${WINDOW_SECONDS}")
+	if [ "${coverage_seconds}" -ge "${MIN_COVERAGE_SECONDS}" ]; then coverage_sufficient=true; else coverage_sufficient=false; fi
+	{
+		printf '{"running":true,"generated_at":%s,"period_started_at":%s,"observed_seconds":%s,"last_probe_at":%s,"probe_age_seconds":%s,"probe_stale_after_seconds":%s,"probe_stale":%s,"rolling_window_seconds":%s,"coverage_24h_seconds":%s,"coverage_24h_percent":%s,"coverage_sufficient":%s,"probe_policy":{"web_success_threshold":%s,"web_total":%s,"ip_success_threshold":%s,"ip_total":%s},"routing":{"active_uplink":"%s","active_device":"%s","active_internet_up":%s,"backup_uplink":"%s","backup_internet_up":%s,"online_uplinks":%s,"redundancy_verified":%s,"changes_since_reset":%s,"last_changed_at":%s},"route_changes":[' \
+			"${generated_at}" "${period_started_at}" "${observed_seconds}" "${last_probe_at}" "${probe_age}" "${probe_stale_after}" "${probe_stale}" "${WINDOW_SECONDS}" \
+			"${coverage_seconds}" "${coverage_percent}" "${coverage_sufficient}" "${web_success_threshold}" "${web_probe_count}" "${ip_success_threshold}" "${ip_probe_count}" \
+			"${active_uplink}" "${active_device}" "${active_internet}" "${backup_uplink}" "${backup_internet}" "${online_uplinks}" "${redundancy_verified}" "${route_changes}" "${last_route_change_at}"
+		write_route_changes_json
+		printf '],"scopes":{'
+		separator=''
+		for scope in overall wwan ethwan; do
+			link=$(get_value "${scope}_link")
+			internet=$(get_value "${scope}_internet")
+			up_seconds=$(get_value "${scope}_up_seconds")
+			internet_seconds=$(get_value "${scope}_internet_seconds")
+			disconnects=$(get_value "${scope}_disconnects")
+			reconnects=$(get_value "${scope}_reconnects")
+			link_since=$(get_value "${scope}_link_since")
+			internet_since=$(get_value "${scope}_internet_since")
+			outage_since=$(get_value "${scope}_outage_since")
+			last_disconnect_at=$(get_value "${scope}_last_disconnect_at")
+			last_reconnect_at=$(get_value "${scope}_last_reconnect_at")
+			last_outage_seconds=$(get_value "${scope}_last_outage_seconds")
+			failure_reason=$(get_value "${scope}_failure_reason")
+			current_link_seconds=0
+			current_internet_seconds=0
+			current_outage_seconds=0
+			[ "${link}" -eq 0 ] || current_link_seconds=$((last_mono - link_since))
+			[ "${internet}" -eq 0 ] || current_internet_seconds=$((last_mono - internet_since))
+			[ "${outage_since}" -eq 0 ] || current_outage_seconds=$((last_mono - outage_since))
+			if [ "${scope}" = overall ]; then
+				denominator=${observed_seconds}
+				basis=router_time
+			else
+				denominator=${up_seconds}
+				basis=link_time
+			fi
+			if [ "${denominator}" -eq 0 ]; then percent=null; else percent=$(percentage "${internet_seconds}" "${denominator}"); fi
+			window_denominator=$(get_value "${scope}_window_denominator")
+			window_online=$(get_value "${scope}_window_online")
+			window_outages=$(get_value "${scope}_window_outages")
+			web_successes=$(get_value "${scope}_web_successes")
+			web_total=$(get_value "${scope}_web_total")
+			ip_successes=$(get_value "${scope}_ip_successes")
+			ip_total=$(get_value "${scope}_ip_total")
+			web_verified=false
+			ip_reachable=false
+			[ "${web_successes}" -lt "${web_success_threshold}" ] || web_verified=true
+			[ "${ip_successes}" -lt "${ip_success_threshold}" ] || ip_reachable=true
+			if [ "${window_denominator}" -eq 0 ]; then window_percent=null; else window_percent=$(percentage "${window_online}" "${window_denominator}"); fi
+			printf '%s"%s":{"link_up":%s,"internet_up":%s,"failure_reason":"%s","link_up_seconds":%s,"current_link_seconds":%s,"current_internet_seconds":%s,"disconnects":%s,"reconnects":%s,"last_disconnect_at":%s,"last_reconnect_at":%s,"internet_up_seconds":%s,"internet_percent":%s,"percentage_basis":"%s","observed_24h_seconds":%s,"internet_24h_seconds":%s,"internet_24h_percent":%s,"outages_24h":%s,"current_outage_seconds":%s,"last_outage_seconds":%s,"probe_evidence":{"web_successes":%s,"web_total":%s,"web_verified":%s,"ip_successes":%s,"ip_total":%s,"ip_reachable":%s}}' \
+				"${separator}" "${scope}" "${link}" "${internet}" "${failure_reason}" "${up_seconds}" "${current_link_seconds}" "${current_internet_seconds}" "${disconnects}" "${reconnects}" "${last_disconnect_at}" "${last_reconnect_at}" "${internet_seconds}" "${percent}" "${basis}" "${window_denominator}" "${window_online}" "${window_percent}" "${window_outages}" "${current_outage_seconds}" "${last_outage_seconds}" \
+				"${web_successes}" "${web_total}" "${web_verified}" "${ip_successes}" "${ip_total}" "${ip_reachable}"
+			separator=','
+		done
+		printf '},"outages":['
+		separator=''
+		if [ -s "${LIVE_HISTORY_FILE}" ]; then
+			while IFS="$(printf '\t')" read -r history_scope started_at ended_at duration reason; do
+				case "${history_scope}:${reason}" in *[!a-z0-9_:]*) continue ;; esac
+				is_uint "${started_at}" && is_uint "${ended_at}" && is_uint "${duration}" || continue
+				if [ "${history_scope}" = overall ]; then service_impact=true; else service_impact=false; fi
+				printf '%s{"scope":"%s","service_impact":%s,"started_at":%s,"ended_at":%s,"duration_seconds":%s,"reason":"%s"}' \
+					"${separator}" "${history_scope}" "${service_impact}" "${started_at}" "${ended_at}" "${duration}" "${reason}"
+				separator=','
+			done <"${LIVE_HISTORY_FILE}"
+		fi
+		printf '],"timeline":['
+		write_timeline_json
+		printf ']}\n'
+	} >"${temporary}" || return 1
+	chmod 0644 "${temporary}"
+	mv "${temporary}" "${STATUS_FILE}"
+}
+
+valid_range() {
+	is_uint "$1" && [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]
+}
+
+valid_ipv4() {
+	address=$1
+	case "${address}" in ''|*[!0-9.]*) return 1 ;; esac
+	remainder=${address}
+	parts=0
+	while [ "${parts}" -lt 3 ]; do
+		octet=${remainder%%.*}
+		[ "${octet}" != "${remainder}" ] || return 1
+		is_uint "${octet}" && [ "${octet}" -le 255 ] || return 1
+		remainder=${remainder#*.}
+		parts=$((parts + 1))
+	done
+	case "${remainder}" in *.*) return 1 ;; esac
+	is_uint "${remainder}" && [ "${remainder}" -le 255 ]
+}
+
+valid_web_probe() {
+	probe=$1
+	expected=${probe%%|*}
+	remainder=${probe#*|}
+	[ "${remainder}" != "${probe}" ] || return 1
+	marker=${remainder%%|*}
+	url=${remainder#*|}
+	[ "${url}" != "${remainder}" ] || return 1
+	valid_range "${expected}" 100 599 || return 1
+	case "${marker}" in ''|*[!A-Za-z0-9._~-]*) return 1 ;; esac
+	case "${url}" in http://*|https://*) ;; *) return 1 ;; esac
+}
+
+load_config() {
+	interval=$(uci -q get travel_router.connectivity.interval 2>/dev/null || true)
+	timeout=$(uci -q get travel_router.connectivity.timeout 2>/dev/null || true)
+	checkpoint_interval=$(uci -q get travel_router.connectivity.checkpoint_interval 2>/dev/null || true)
+	web_success_threshold=$(uci -q get travel_router.connectivity.web_success_threshold 2>/dev/null || true)
+	ip_success_threshold=$(uci -q get travel_router.connectivity.ip_success_threshold 2>/dev/null || true)
+	configured_web_probes=$(uci -q get travel_router.connectivity.web_probe 2>/dev/null || true)
+	configured_ip_probes=$(uci -q get travel_router.connectivity.ip_probe 2>/dev/null || true)
+	legacy_probe_url=$(uci -q get travel_router.connectivity.probe_url 2>/dev/null || true)
+	legacy_expected_status=$(uci -q get travel_router.connectivity.expected_status 2>/dev/null || true)
+	interfaces=$(uci -q get travel_router.connectivity.interface 2>/dev/null || true)
+
+	config_warning=0
+	if ! valid_range "${interval}" 10 3600; then
+		interval=60
+		config_warning=1
+	fi
+	if ! valid_range "${timeout}" 1 30; then
+		timeout=5
+		config_warning=1
+	fi
+	if ! valid_range "${checkpoint_interval}" 300 86400; then
+		checkpoint_interval=3600
+		config_warning=1
+	fi
+
+	web_probes=''
+	web_probe_count=0
+	if [ -z "${configured_web_probes}" ]; then
+		configured_web_probes=${DEFAULT_WEB_PROBES}
+		if [ -n "${legacy_probe_url}" ] && [ "${legacy_probe_url}" != 'http://connectivitycheck.gstatic.com/generate_204' ]; then
+			valid_range "${legacy_expected_status}" 100 599 || legacy_expected_status=204
+			configured_web_probes="${legacy_expected_status}|-|${legacy_probe_url} 200|Microsoft~Connect~Test|http://www.msftconnecttest.com/connecttest.txt 200|success|http://detectportal.firefox.com/success.txt"
+		fi
+	fi
+	for probe in ${configured_web_probes}; do
+		if valid_web_probe "${probe}" && [ "${web_probe_count}" -lt "${MAX_WEB_PROBES}" ]; then
+			case " ${web_probes} " in *" ${probe} "*) config_warning=1; continue ;; esac
+			web_probes="${web_probes}${web_probes:+ }${probe}"
+			web_probe_count=$((web_probe_count + 1))
+		else
+			config_warning=1
+		fi
+	done
+	if [ "${web_probe_count}" -eq 0 ]; then
+		web_probes=${DEFAULT_WEB_PROBES}
+		web_probe_count=3
+		config_warning=1
+	fi
+	if ! valid_range "${web_success_threshold}" 1 "${web_probe_count}"; then
+		web_success_threshold=2
+		[ "${web_probe_count}" -ge 2 ] || web_success_threshold=1
+		config_warning=1
+	fi
+
+	ip_probes=''
+	ip_probe_count=0
+	[ -n "${configured_ip_probes}" ] || configured_ip_probes=${DEFAULT_IP_PROBES}
+	for address in ${configured_ip_probes}; do
+		if valid_ipv4 "${address}" && [ "${ip_probe_count}" -lt "${MAX_IP_PROBES}" ]; then
+			case " ${ip_probes} " in *" ${address} "*) config_warning=1; continue ;; esac
+			ip_probes="${ip_probes}${ip_probes:+ }${address}"
+			ip_probe_count=$((ip_probe_count + 1))
+		else
+			config_warning=1
+		fi
+	done
+	if [ "${ip_probe_count}" -eq 0 ]; then
+		ip_probes=${DEFAULT_IP_PROBES}
+		ip_probe_count=4
+		config_warning=1
+	fi
+	if ! valid_range "${ip_success_threshold}" 1 "${ip_probe_count}"; then
+		ip_success_threshold=2
+		[ "${ip_probe_count}" -ge 2 ] || ip_success_threshold=1
+		config_warning=1
+	fi
+
+	monitor_wwan=0
+	monitor_ethwan=0
+	valid_interfaces=0
+	for interface in ${interfaces:-wwan ethwan}; do
+		case "${interface}" in
+		wwan) monitor_wwan=1; valid_interfaces=1 ;;
+		ethwan) monitor_ethwan=1; valid_interfaces=1 ;;
+		*) config_warning=1 ;;
+		esac
+	done
+	if [ "${valid_interfaces}" -eq 0 ]; then
+		monitor_wwan=1
+		monitor_ethwan=1
+		config_warning=1
+	fi
+	[ "${config_warning}" -eq 0 ] || log 'invalid connectivity configuration; using safe defaults where required'
+}
+
+interface_is_up() {
+	interface=$1
+	[ "$(ifstatus "${interface}" 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null)" = true ]
+}
+
+interface_device() {
+	interface=$1
+	device=$(ifstatus "${interface}" 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null)
+	case "${device}" in ''|*[!A-Za-z0-9_.:-]*) return 1 ;; esac
+	printf '%s\n' "${device}"
+}
+
+refresh_route_status() {
+	previous_uplink=${active_uplink}
+	detected_uplink=none
+	detected_device=$(ip -4 route show default 2>/dev/null | sed -n '1{s/.* dev \([^ ]*\).*/\1/p;}')
+	case "${detected_device}" in ''|*[!A-Za-z0-9_.:-]*) detected_device='' ;; esac
+	wwan_device=$(interface_device wwan) || wwan_device=''
+	ethwan_device=$(interface_device ethwan) || ethwan_device=''
+	if [ -n "${detected_device}" ] && [ "${detected_device}" = "${wwan_device}" ]; then
+		detected_uplink=wwan
+	elif [ -n "${detected_device}" ] && [ "${detected_device}" = "${ethwan_device}" ]; then
+		detected_uplink=ethwan
+	elif [ -n "${detected_device}" ]; then
+		detected_uplink=other
+	fi
+	if [ "${route_initialized}" -eq 1 ] && [ "${previous_uplink}" != "${detected_uplink}" ]; then
+		changed_at=$(epoch_now)
+		route_changes=$((route_changes + 1))
+		last_route_change_at=${changed_at}
+		append_route_change "${changed_at}" "${previous_uplink}" "${detected_uplink}" || log 'unable to append route change history'
+	fi
+	route_initialized=1
+	active_uplink=${detected_uplink}
+	active_device=${detected_device}
+
+	wwan_online=$(get_value wwan_internet)
+	ethwan_online=$(get_value ethwan_internet)
+	online_uplinks=$((wwan_online + ethwan_online))
+	active_internet=false
+	backup_uplink=none
+	backup_internet=false
+	case "${active_uplink}" in
+	wwan)
+		[ "${wwan_online}" -eq 0 ] || active_internet=true
+		backup_uplink=ethwan
+		[ "${ethwan_online}" -eq 0 ] || backup_internet=true
+		;;
+	ethwan)
+		[ "${ethwan_online}" -eq 0 ] || active_internet=true
+		backup_uplink=wwan
+		[ "${wwan_online}" -eq 0 ] || backup_internet=true
+		;;
+	esac
+	if [ "${online_uplinks}" -gt 1 ]; then redundancy_verified=true; else redundancy_verified=false; fi
+}
+
+set_internet() {
+	scope=$1
+	new_state=$2
+	reason=$3
+	old_state=$(get_value "${scope}_internet")
+	set_value "${scope}_failure_reason" "${reason}"
+	[ "${old_state}" -ne "${new_state}" ] || return 0
+	set_value "${scope}_internet" "${new_state}"
+	if [ "${new_state}" -eq 0 ]; then
+		set_value "${scope}_internet_since" 0
+		internet_ever=$(get_value "${scope}_internet_ever")
+		if [ "${internet_ever}" -eq 1 ]; then
+			set_value "${scope}_outage_since" "${last_mono}"
+			set_value "${scope}_outage_started_at" "$(epoch_now)"
+			set_value "${scope}_outage_reason" "${reason}"
+			record_window_outage "${scope}" || log 'unable to record rolling outage count'
+		fi
+	else
+		set_value "${scope}_internet_since" "${last_mono}"
+		set_value "${scope}_internet_ever" 1
+		outage_since=$(get_value "${scope}_outage_since")
+		if [ "${outage_since}" -gt 0 ]; then
+			duration=$((last_mono - outage_since))
+			[ "${duration}" -ge 0 ] || duration=0
+			started_at=$(get_value "${scope}_outage_started_at")
+			ended_at=$(epoch_now)
+			if [ "${started_at}" -eq 0 ] && [ "${ended_at}" -gt "${duration}" ]; then started_at=$((ended_at - duration)); fi
+			outage_reason=$(get_value "${scope}_outage_reason")
+			set_value "${scope}_last_outage_seconds" "${duration}"
+			append_history "${scope}" "${started_at}" "${ended_at}" "${duration}" "${outage_reason}" || log 'unable to append connectivity outage history'
+		fi
+		set_value "${scope}_outage_since" 0
+		set_value "${scope}_outage_started_at" 0
+		set_value "${scope}_outage_reason" none
+		set_value "${scope}_failure_reason" none
+	fi
+}
+
+set_link() {
+	scope=$1
+	new_state=$2
+	old_state=$(get_value "${scope}_link")
+	[ "${old_state}" -ne "${new_state}" ] || return 0
+	set_value "${scope}_link" "${new_state}"
+	if [ "${new_state}" -eq 0 ]; then
+		add_value "${scope}_disconnects" 1
+		set_value "${scope}_link_since" 0
+		set_value "${scope}_last_disconnect_at" "$(epoch_now)"
+		set_internet "${scope}" 0 link_down
+	else
+		set_value "${scope}_link_since" "${last_mono}"
+		ever=$(get_value "${scope}_ever")
+		if [ "${ever}" -eq 1 ]; then
+			add_value "${scope}_reconnects" 1
+			set_value "${scope}_last_reconnect_at" "$(epoch_now)"
+		else
+			set_value "${scope}_ever" 1
+		fi
+	fi
+}
+
+refresh_overall_link() {
+	new_state=0
+	wwan_state=$(get_value wwan_link)
+	ethwan_state=$(get_value ethwan_link)
+	if [ "${wwan_state}" -eq 1 ] || [ "${ethwan_state}" -eq 1 ]; then
+		new_state=1
+	fi
+	set_link overall "${new_state}"
+}
+
+poll_links() {
+	if [ "${monitor_wwan}" -eq 1 ] && interface_is_up wwan; then set_link wwan 1; else set_link wwan 0; fi
+	if [ "${monitor_ethwan}" -eq 1 ] && interface_is_up ethwan; then set_link ethwan 1; else set_link ethwan 0; fi
+	refresh_overall_link
+}
+
+process_events() {
+	for event_file in "${EVENT_DIR}"/event.*; do
+		[ -f "${event_file}" ] || continue
+		IFS=' ' read -r interface action <"${event_file}" || true
+		rm -f "${event_file}"
+		case "${interface}:${action}" in
+		wwan:ifup) [ "${monitor_wwan}" -eq 0 ] || set_link wwan 1 ;;
+		wwan:ifdown) [ "${monitor_wwan}" -eq 0 ] || set_link wwan 0 ;;
+		ethwan:ifup) [ "${monitor_ethwan}" -eq 0 ] || set_link ethwan 1 ;;
+		ethwan:ifdown) [ "${monitor_ethwan}" -eq 0 ] || set_link ethwan 0 ;;
+		esac
+	done
+	refresh_overall_link
+}
+
+probe_web_target() {
+	interface=$1
+	l3_device=$2
+	index=$3
+	probe=$4
+	expected_status=${probe%%|*}
+	remainder=${probe#*|}
+	expected_marker=${remainder%%|*}
+	probe_url=${remainder#*|}
+	body_file=${RUNTIME_DIR}/${interface}.web-body.${index}
+	http_status=$(curl --interface "${l3_device}" --connect-timeout "${timeout}" --max-time "${timeout}" \
+		--silent --output "${body_file}" --write-out '%{http_code}' "${probe_url}" 2>/dev/null)
+	curl_status=$?
+	if [ "${curl_status}" -eq 6 ]; then result='0 dns_failed'
+	elif [ "${curl_status}" -eq 28 ]; then result='0 web_timeout'
+	elif [ "${curl_status}" -ne 0 ]; then result='0 web_failed'
+	elif [ "${http_status}" != "${expected_status}" ]; then
+		case "${http_status}" in 2??|3??) result='0 captive_portal' ;; *) result='0 unexpected_http_status' ;; esac
+	elif [ "${expected_marker}" != - ]; then
+		marker=$(printf '%s' "${expected_marker}" | tr '~' ' ')
+		if grep -Fq "${marker}" "${body_file}" 2>/dev/null; then result='1 none'; else result='0 captive_portal'; fi
+	else
+		result='1 none'
+	fi
+	rm -f "${body_file}"
+	printf '%s\n' "${result}"
+}
+
+probe_ip_target() {
+	l3_device=$1
+	address=$2
+	if ping -I "${l3_device}" -c 1 -W "${timeout}" "${address}" >/dev/null 2>&1; then printf '1\n'; else printf '0\n'; fi
+}
+
+probe_interface() {
+	interface=$1
+	status_file=${RUNTIME_DIR}/${interface}.ifstatus.$$
+	if ! ifstatus "${interface}" >"${status_file}" 2>/dev/null; then
+		rm -f "${status_file}"
+		printf '0 interface_unavailable 0 %s 0 %s\n' "${web_probe_count}" "${ip_probe_count}"
+		return 0
+	fi
+	l3_device=$(jsonfilter -i "${status_file}" -e '@.l3_device' 2>/dev/null)
+	dns_servers=$(jsonfilter -i "${status_file}" -e '@["dns-server"][*]' 2>/dev/null)
+	rm -f "${status_file}"
+	if [ -z "${l3_device}" ]; then
+		printf '0 no_device 0 %s 0 %s\n' "${web_probe_count}" "${ip_probe_count}"
+		return 0
+	fi
+
+	index=0
+	for probe in ${web_probes}; do
+		probe_web_target "${interface}" "${l3_device}" "${index}" "${probe}" >"${RUNTIME_DIR}/${interface}.web-result.${index}" &
+		index=$((index + 1))
+	done
+	index=0
+	for address in ${ip_probes}; do
+		probe_ip_target "${l3_device}" "${address}" >"${RUNTIME_DIR}/${interface}.ip-result.${index}" &
+		index=$((index + 1))
+	done
+	wait
+
+	web_successes=0
+	dns_failures=0
+	captive_failures=0
+	timeout_failures=0
+	index=0
+	while [ "${index}" -lt "${web_probe_count}" ]; do
+		result_file=${RUNTIME_DIR}/${interface}.web-result.${index}
+		IFS=' ' read -r target_success target_reason <"${result_file}" || true
+		rm -f "${result_file}"
+		if [ "${target_success}" = 1 ]; then web_successes=$((web_successes + 1)); fi
+		case "${target_reason}" in
+		dns_failed) dns_failures=$((dns_failures + 1)) ;;
+		captive_portal) captive_failures=$((captive_failures + 1)) ;;
+		web_timeout) timeout_failures=$((timeout_failures + 1)) ;;
+		esac
+		index=$((index + 1))
+	done
+	ip_successes=0
+	index=0
+	while [ "${index}" -lt "${ip_probe_count}" ]; do
+		result_file=${RUNTIME_DIR}/${interface}.ip-result.${index}
+		IFS=' ' read -r target_success <"${result_file}" || true
+		rm -f "${result_file}"
+		[ "${target_success}" != 1 ] || ip_successes=$((ip_successes + 1))
+		index=$((index + 1))
+	done
+
+	if [ "${web_successes}" -ge "${web_success_threshold}" ]; then
+		probe_result=1
+		probe_reason=none
+	elif [ "${captive_failures}" -gt 0 ]; then
+		probe_result=0
+		probe_reason=captive_portal
+	elif [ -z "${dns_servers}" ] && [ "${ip_successes}" -ge "${ip_success_threshold}" ]; then
+		probe_result=0
+		probe_reason=no_dns_servers_ip_reachable
+	elif [ "${dns_failures}" -eq "${web_probe_count}" ] && [ "${ip_successes}" -ge "${ip_success_threshold}" ]; then
+		probe_result=0
+		probe_reason=dns_failed_ip_reachable
+	elif [ "${dns_failures}" -eq "${web_probe_count}" ]; then
+		probe_result=0
+		probe_reason=dns_failed
+	elif [ "${ip_successes}" -ge "${ip_success_threshold}" ]; then
+		probe_result=0
+		probe_reason=web_failed_ip_reachable
+	elif [ "${timeout_failures}" -eq "${web_probe_count}" ]; then
+		probe_result=0
+		probe_reason=web_timeout
+	else
+		probe_result=0
+		probe_reason=web_failed
+	fi
+	printf '%s %s %s %s %s %s\n' "${probe_result}" "${probe_reason}" "${web_successes}" "${web_probe_count}" "${ip_successes}" "${ip_probe_count}"
+}
+
+run_probes() {
+	for scope in wwan ethwan; do
+		result_file=${RUNTIME_DIR}/${scope}.probe.$$
+		link=$(get_value "${scope}_link")
+		monitored=$(get_value "monitor_${scope}")
+		if [ "${monitored}" -eq 1 ] && [ "${link}" -eq 1 ]; then
+			probe_interface "${scope}" >"${result_file}" &
+		else
+			printf '0 link_down 0 %s 0 %s\n' "${web_probe_count}" "${ip_probe_count}" >"${result_file}"
+		fi
+	done
+	wait
+	for scope in wwan ethwan; do
+		result_file=${RUNTIME_DIR}/${scope}.probe.$$
+		IFS=' ' read -r result reason web_successes web_total ip_successes ip_total <"${result_file}" || true
+		rm -f "${result_file}"
+		[ "${result}" = 1 ] || result=0
+		case "${reason}" in ''|*[!a-z0-9_]*) reason=unknown ;; esac
+		for evidence in web_successes web_total ip_successes ip_total; do
+			value=$(get_value "${evidence}")
+			is_uint "${value}" || set_value "${evidence}" 0
+		done
+		set_value "${scope}_web_successes" "${web_successes}"
+		set_value "${scope}_web_total" "${web_total}"
+		set_value "${scope}_ip_successes" "${ip_successes}"
+		set_value "${scope}_ip_total" "${ip_total}"
+		set_internet "${scope}" "${result}" "${reason}"
+	done
+	wwan_state=$(get_value wwan_internet)
+	ethwan_state=$(get_value ethwan_internet)
+	overall_state=0
+	if [ "${wwan_state}" -eq 1 ] || [ "${ethwan_state}" -eq 1 ]; then
+		overall_state=1
+	fi
+	if [ "${overall_state}" -eq 1 ]; then
+		overall_reason=none
+	elif [ "$(get_value overall_link)" -eq 0 ]; then
+		overall_reason=link_down
+	elif [ "$(get_value wwan_link)" -eq 1 ] && [ "$(get_value ethwan_link)" -eq 1 ]; then
+		wwan_reason=$(get_value wwan_failure_reason)
+		ethwan_reason=$(get_value ethwan_failure_reason)
+		if [ "${wwan_reason}" = "${ethwan_reason}" ]; then overall_reason=${wwan_reason}; else overall_reason=all_upstreams_failed; fi
+	elif [ "$(get_value wwan_link)" -eq 1 ]; then
+		overall_reason=$(get_value wwan_failure_reason)
+	else
+		overall_reason=$(get_value ethwan_failure_reason)
+	fi
+	set_internet overall "${overall_state}" "${overall_reason}"
+	overall_web_successes=$(get_value wwan_web_successes)
+	[ "$(get_value ethwan_web_successes)" -le "${overall_web_successes}" ] || overall_web_successes=$(get_value ethwan_web_successes)
+	overall_ip_successes=$(get_value wwan_ip_successes)
+	[ "$(get_value ethwan_ip_successes)" -le "${overall_ip_successes}" ] || overall_ip_successes=$(get_value ethwan_ip_successes)
+	set_value overall_web_total "${web_probe_count}"
+	set_value overall_ip_total "${ip_probe_count}"
+	refresh_route_status
+	last_probe_at=$(epoch_now)
+}
+
+accumulate_to() {
+	now=$1
+	delta=$((now - last_mono))
+	[ "${delta}" -ge 0 ] || delta=0
+	record_window_time "${delta}" || log 'unable to update rolling connectivity window'
+	observed_seconds=$((observed_seconds + delta))
+	for scope in overall wwan ethwan; do
+		link=$(get_value "${scope}_link")
+		internet=$(get_value "${scope}_internet")
+		[ "${link}" -eq 0 ] || add_value "${scope}_up_seconds" "${delta}"
+		[ "${internet}" -eq 0 ] || add_value "${scope}_internet_seconds" "${delta}"
+	done
+	last_mono=${now}
+}
+
+reset_state() {
+	period_started_at=$(epoch_now)
+	observed_seconds=0
+	last_probe_at=0
+	route_changes=0
+	last_route_change_at=0
+	for scope in overall wwan ethwan; do
+		link=$(get_value "${scope}_link")
+		internet=$(get_value "${scope}_internet")
+		set_value "${scope}_ever" "${link}"
+		set_value "${scope}_up_seconds" 0
+		set_value "${scope}_disconnects" 0
+		set_value "${scope}_reconnects" 0
+		set_value "${scope}_internet_ever" "${internet}"
+		set_value "${scope}_outage_since" 0
+		set_value "${scope}_outage_started_at" 0
+		set_value "${scope}_outage_reason" none
+		set_value "${scope}_internet_seconds" 0
+		set_value "${scope}_last_disconnect_at" 0
+		set_value "${scope}_last_reconnect_at" 0
+		set_value "${scope}_last_outage_seconds" 0
+	done
+	: >"${LIVE_HISTORY_FILE}"
+	: >"${LIVE_WINDOW_FILE}"
+	: >"${LIVE_ROUTE_FILE}"
+	checkpoint_mono=${last_mono}
+	rm -f "${RESET_FILE}"
+	write_checkpoint || log 'unable to persist reset statistics'
+	log 'connectivity statistics reset'
+}
+
+shutdown_monitor() {
+	now=$(monotonic_now)
+	accumulate_to "${now}"
+	write_state "${LIVE_FILE}" 1 || true
+	write_checkpoint || log 'unable to save connectivity statistics during shutdown'
+	write_status || true
+	rm -f "${PID_FILE}"
+	exit 0
+}
+
+run_monitor() {
+	umask 077
+	mkdir -p "${RUNTIME_DIR}" "${EVENT_DIR}" "${PERSISTENT_FILE%/*}" "${HISTORY_FILE%/*}" "${WINDOW_FILE%/*}" "${ROUTE_FILE%/*}" || exit 1
+	printf '%s\n' "$$" >"${PID_FILE}"
+	trap 'touch "${RESET_FILE}"' USR1
+	trap 'shutdown_monitor' TERM INT
+
+	initialize_state
+	load_config
+	current_boot_id=$(sed -n '1p' "${BOOT_ID_FILE}" 2>/dev/null)
+	case "${current_boot_id}" in *[!A-Fa-f0-9-]*|'') current_boot_id=unknown ;; esac
+	load_state "${PERSISTENT_FILE}" || true
+	same_boot=0
+	if [ -s "${LIVE_FILE}" ]; then
+		live_boot_id=$(sed -n 's/^boot_id=//p' "${LIVE_FILE}" | sed -n '1p')
+		if [ "${live_boot_id}" = "${current_boot_id}" ]; then
+			load_state "${LIVE_FILE}" || true
+			same_boot=1
+		fi
+	fi
+	if [ "${same_boot}" -eq 0 ]; then
+		if [ -s "${HISTORY_FILE}" ]; then head -n "${HISTORY_LIMIT}" "${HISTORY_FILE}" >"${LIVE_HISTORY_FILE}"; else : >"${LIVE_HISTORY_FILE}"; fi
+		if [ -s "${WINDOW_FILE}" ]; then head -n "${WINDOW_BUCKET_LIMIT}" "${WINDOW_FILE}" >"${LIVE_WINDOW_FILE}"; else : >"${LIVE_WINDOW_FILE}"; fi
+		if [ -s "${ROUTE_FILE}" ]; then head -n "${ROUTE_LIMIT}" "${ROUTE_FILE}" >"${LIVE_ROUTE_FILE}"; else : >"${LIVE_ROUTE_FILE}"; fi
+	fi
+	boot_id=${current_boot_id}
+	now=$(monotonic_now)
+	if [ "${same_boot}" -eq 1 ] && [ "${last_mono}" -lt "${now}" ]; then
+		# Preserve session start times, but do not invent observations while the monitor was stopped.
+		last_mono=${now}
+	elif [ "${last_mono}" -eq 0 ] || [ "${last_mono}" -gt "${now}" ]; then
+		last_mono=0
+		accumulate_to "${now}"
+	fi
+	[ "${period_started_at}" -ne 0 ] || period_started_at=$(epoch_now)
+	poll_links
+	for scope in overall wwan ethwan; do
+		link=$(get_value "${scope}_link")
+		[ "${link}" -eq 0 ] || set_value "${scope}_ever" 1
+	done
+	checkpoint_mono=${now}
+	next_probe=${now}
+	next_link_poll=${now}
+	loop_count=0
+	is_uint "${MAX_LOOPS}" || MAX_LOOPS=0
+
+	while :; do
+		now=$(monotonic_now)
+		accumulate_to "${now}"
+		[ ! -f "${RESET_FILE}" ] || reset_state
+		process_events
+		if [ "${now}" -ge "${next_link_poll}" ]; then
+			poll_links
+			next_link_poll=$((now + 2))
+		fi
+		if [ "${now}" -ge "${next_probe}" ]; then
+			run_probes
+			now=$(monotonic_now)
+			accumulate_to "${now}"
+			next_probe=$((now + interval))
+		fi
+		[ "${period_started_at}" -ne 0 ] || period_started_at=$(epoch_now)
+		write_state "${LIVE_FILE}" 1 || log 'unable to save live connectivity state'
+		write_status || log 'unable to publish connectivity status'
+		if [ $((now - checkpoint_mono)) -ge "${checkpoint_interval}" ]; then
+			write_checkpoint || log 'unable to checkpoint connectivity statistics'
+			checkpoint_mono=${now}
+		fi
+		loop_count=$((loop_count + 1))
+		[ "${MAX_LOOPS}" -eq 0 ] || [ "${loop_count}" -lt "${MAX_LOOPS}" ] || shutdown_monitor
+		sleep 1
+	done
+}
+
+queue_event() {
+	interface=${1:-}
+	action=${2:-}
+	case "${interface}:${action}" in wwan:ifup|wwan:ifdown|ethwan:ifup|ethwan:ifdown) ;; *) exit 0 ;; esac
+	mkdir -p "${EVENT_DIR}" || exit 0
+	event_file=$(mktemp "${EVENT_DIR}/event.XXXXXX") || exit 0
+	printf '%s %s\n' "${interface}" "${action}" >"${event_file}"
+}
+
+request_reset() {
+	mkdir -p "${RUNTIME_DIR}"
+	touch "${RESET_FILE}"
+	if [ -s "${PID_FILE}" ]; then
+		pid=$(sed -n '1p' "${PID_FILE}")
+		if is_uint "${pid}"; then kill -USR1 "${pid}" 2>/dev/null || true; fi
+	fi
+	sleep 1
+	[ ! -s "${STATUS_FILE}" ] || cat "${STATUS_FILE}"
+}
+
+command=${1:-}
+case "${command}" in
+run) run_monitor ;;
+status)
+	if [ -s "${STATUS_FILE}" ]; then cat "${STATUS_FILE}"; else printf '{"running":false}\n'; fi
+	;;
+reset) request_reset ;;
+event) queue_event "${2:-}" "${3:-}" ;;
+-h|--help|'') usage ;;
+*) usage >&2; exit 2 ;;
+esac

@@ -9,6 +9,7 @@ required_files=(
   versions.env packages.txt packages.manifest.lock Makefile README.md LICENSE SECURITY.md
   files/etc/config/network files/etc/config/firewall files/etc/config/dhcp
   files/usr/sbin/travel-router-ethernet-mode
+  files/usr/sbin/travel-router-connectivity
   files/usr/sbin/travel-router-radio-discovery
   files/usr/sbin/travel-router-wireless-diagnostics
   .github/workflows/build.yml

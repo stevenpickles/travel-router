@@ -7,3 +7,5 @@
 5. Eject the card cleanly, insert it into the powered-off Pi, connect direct Ethernet, and then power on.
 
 The sysupgrade image is for upgrading an already-running matching OpenWrt installation. Do not use it for the first SD-card flash. This project never flashes media automatically.
+
+When sysupgrade retains settings, the bootstrap treats Travelmate's restored `trm_enabled` value as authoritative. Enabled configurations regain service autostart without replacing their selected interface; disabled configurations remain disabled.

@@ -34,6 +34,23 @@ function reasonLabel(reason) {
 	return reasons[reason] || reasons.unknown;
 }
 
+function reasonAdvice(reason) {
+	var advice = {
+		link_down: _('Check the uplink cable, Wi-Fi association, or interface state.'),
+		interface_unavailable: _('Check that the configured network interface exists and is enabled.'),
+		no_device: _('Check whether netifd assigned a layer-3 device to the uplink.'),
+		no_dns_servers: _('Check whether the upstream supplied usable DNS servers.'),
+		dns_failed: _('Check upstream DNS reachability or try another DNS resolver.'),
+		web_timeout: _('Check upstream signal, congestion, and gateway reachability.'),
+		web_failed: _('Check the upstream route and configured connectivity probe.'),
+		captive_portal: _('Open the upstream login page and complete captive-portal authentication.'),
+		unexpected_http_status: _('Check whether the probe is intercepted or its expected response changed.'),
+		all_upstreams_failed: _('Check both uplinks; neither currently passes DNS and web verification.'),
+		unknown: _('Inspect the uplink state and run a fresh connectivity check.')
+	};
+	return advice[reason] || advice.unknown;
+}
+
 function stateLabel(active, good, bad, title) {
 	return E('span', {
 		'class': active ? 'label success' : 'label warning',
@@ -155,6 +172,45 @@ function detailMetric(label, value, detail) {
 		E('div', { 'class': 'cbi-section-descr' }, [ label ]),
 		E('div', { 'style': 'font-weight:600;margin:.1em 0' }, [ value ]),
 		E('div', { 'class': 'cbi-section-descr' }, [ detail ])
+	]);
+}
+
+function activeIncidentView(data, stale, labels) {
+	if (stale || !data.last_probe_at)
+		return null;
+
+	var overall = data.scopes.overall || {};
+	var affected = [ 'wwan', 'ethwan' ].filter(function(scope) {
+		var stats = data.scopes[scope] || {};
+		return !stats.internet_up && Number(stats.current_outage_seconds) > 0;
+	});
+	var routerWide = !overall.internet_up && Number(overall.current_outage_seconds) > 0;
+	if (!routerWide && (!overall.internet_up || !affected.length))
+		return null;
+
+	var reason = routerWide ? overall.failure_reason : (data.scopes[affected[0]] || {}).failure_reason;
+	var duration = routerWide
+		? Number(overall.current_outage_seconds)
+		: affected.reduce(function(longest, scope) {
+			return Math.max(longest, Number((data.scopes[scope] || {}).current_outage_seconds) || 0);
+		}, 0);
+	var title = routerWide
+		? _('Internet outage in progress · %s').format(formatDuration(duration))
+		: _('Uplink disruption in progress · %s').format(formatDuration(duration));
+	var impact = routerWide
+		? _('Clients do not have verified internet access.')
+		: _('%s affected; another uplink is preserving verified internet access.').format(affected.map(function(scope) {
+			return labels[scope] || scope;
+		}).join(', '));
+
+	return E('div', {
+		'class': 'alert-message ' + (routerWide ? 'error' : 'warning'),
+		'style': 'margin:.75em 0'
+	}, [
+		E('strong', {}, [ title ]),
+		E('div', { 'style': 'margin-top:.35em' }, [
+			_('%s %s Cause: %s').format(impact, reasonAdvice(reason), reasonLabel(reason))
+		])
 	]);
 }
 
@@ -408,6 +464,7 @@ return baseclass.extend({
 					'click': ui.createHandlerFn(this, 'handleReset')
 				}, [ _('Reset statistics') ])
 			]),
+			activeIncidentView(data, stale, labels),
 			cards,
 			E('h4', {}, [ _('Internet health · last 24 hours') ]),
 			timelineView(data),

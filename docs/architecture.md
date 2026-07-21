@@ -8,7 +8,7 @@ IPv4 uses firewall4 masquerading. IPv6 is intentionally retained: `wwan6` and `e
 
 The built-in Broadcom radio receives no enabled interface. Before role assignment an unbound disabled template may be associated with it internally, but it cannot transmit; assigning a verified USB MAC rebinds the role.
 
-Travelmate is installed and disabled. It is configured to use `wwan` only after the operator has created a station configuration.
+Travelmate is installed and disabled on a fresh image. The first-boot script supplies `wwan` only when its interface setting is absent. On sysupgrade, a restored enabled configuration retains its selected interface and re-enables service autostart; a restored disabled configuration remains disabled.
 
 ## Connectivity measurement
 

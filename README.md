@@ -82,6 +82,8 @@ Use Raspberry Pi Imager, choose **Use custom**, and select the generated `*-rpi-
 
 7. In LuCI, set a unique AP passphrase of at least 16 characters, confirm WPA2/WPA3 mixed mode, and enable `local_ap`/`usb_ap`. Add upstream networks under Wireless or Travelmate; no upstream SSID is shipped.
 
+Travelmate is disabled on a fresh installation. After it is explicitly enabled, sysupgrade with retained settings preserves both `trm_enabled` and the selected Travelmate interface and restores service autostart. An explicitly disabled configuration remains disabled.
+
 ## Ethernet mode
 
 ```sh

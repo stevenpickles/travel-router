@@ -18,6 +18,14 @@ printf '01234567-89ab-cdef-0123-456789abcdef\n' >"${tmp_dir}/boot_id"
 
 cat >"${mock_bin}/uci" <<'EOF'
 #!/bin/sh
+if [ -f "${MOCK_STATE_DIR}/invalid_config" ]; then
+	case "${3:-}" in
+	travel_router.connectivity.web_success_threshold) echo 9; exit 0 ;;
+	travel_router.connectivity.ip_success_threshold) echo 0; exit 0 ;;
+	travel_router.connectivity.web_probe) echo 'invalid-probe'; exit 0 ;;
+	travel_router.connectivity.ip_probe) echo '999.1.1.1 invalid'; exit 0 ;;
+	esac
+fi
 case "${3:-}" in
 travel_router.connectivity.interval) echo 10 ;;
 travel_router.connectivity.timeout) echo 1 ;;
@@ -78,6 +86,7 @@ done
 : >"${output}"
 [ ! -f "${MOCK_STATE_DIR}/dns_fail" ] || exit 6
 [ ! -f "${MOCK_STATE_DIR}/web_fail" ] || exit 1
+[ ! -f "${MOCK_STATE_DIR}/google_fail" ] || { case "${url}" in *connectivitycheck.gstatic.com*) exit 1 ;; esac; }
 if [ -f "${MOCK_STATE_DIR}/captive_portal" ]; then
 	printf 'Sign in' >"${output}"
 	printf '200'
@@ -191,6 +200,34 @@ TR_CONNECTIVITY_UPTIME_FILE="${tmp_dir}/uptime" TR_CONNECTIVITY_MAX_LOOPS=1 "${u
 redundant_status=$(TR_CONNECTIVITY_RUNTIME_DIR="${redundant_runtime}" "${utility}" status)
 assert_contains "${redundant_status}" '"routing":{"active_uplink":"ethwan","active_device":"ethwan0","active_internet_up":true,"backup_uplink":"wwan","backup_internet_up":true,"online_uplinks":2,"redundancy_verified":true,"changes_since_reset":0,"last_changed_at":0}' 'active route with verified backup'
 rm -f "${tmp_dir}/active_device" "${tmp_dir}/ethwan_up"
+
+quorum_runtime=${tmp_dir}/quorum-run
+quorum_state=${tmp_dir}/quorum-state/connectivity.state
+mkdir -p "${quorum_runtime}"
+printf '10.00 0.00\n' >"${tmp_dir}/uptime"
+printf '0\n' >"${tmp_dir}/phase"
+touch "${tmp_dir}/google_fail"
+PATH="${mock_bin}:${PATH}" MOCK_STATE_DIR="${tmp_dir}" TR_CONNECTIVITY_RUNTIME_DIR="${quorum_runtime}" \
+TR_CONNECTIVITY_STATE_FILE="${quorum_state}" TR_CONNECTIVITY_BOOT_ID_FILE="${tmp_dir}/boot_id" \
+TR_CONNECTIVITY_UPTIME_FILE="${tmp_dir}/uptime" TR_CONNECTIVITY_MAX_LOOPS=1 "${utility}" run
+quorum_status=$(TR_CONNECTIVITY_RUNTIME_DIR="${quorum_runtime}" "${utility}" status)
+assert_contains "${quorum_status}" '"wwan":{"link_up":1,"internet_up":1' 'two-of-three hostname quorum'
+assert_contains "${quorum_status}" '"web_successes":2,"web_total":3,"web_verified":true' 'partial hostname quorum evidence'
+rm -f "${tmp_dir}/google_fail"
+
+fallback_runtime=${tmp_dir}/fallback-config-run
+fallback_state=${tmp_dir}/fallback-config-state/connectivity.state
+mkdir -p "${fallback_runtime}"
+printf '10.00 0.00\n' >"${tmp_dir}/uptime"
+printf '0\n' >"${tmp_dir}/phase"
+touch "${tmp_dir}/invalid_config"
+PATH="${mock_bin}:${PATH}" MOCK_STATE_DIR="${tmp_dir}" TR_CONNECTIVITY_RUNTIME_DIR="${fallback_runtime}" \
+TR_CONNECTIVITY_STATE_FILE="${fallback_state}" TR_CONNECTIVITY_BOOT_ID_FILE="${tmp_dir}/boot_id" \
+TR_CONNECTIVITY_UPTIME_FILE="${tmp_dir}/uptime" TR_CONNECTIVITY_MAX_LOOPS=1 "${utility}" run
+fallback_status=$(TR_CONNECTIVITY_RUNTIME_DIR="${fallback_runtime}" "${utility}" status)
+assert_contains "${fallback_status}" '"probe_policy":{"web_success_threshold":2,"web_total":3,"ip_success_threshold":2,"ip_total":4}' 'safe probe configuration fallback'
+assert_contains "${fallback_status}" '"wwan":{"link_up":1,"internet_up":1' 'fallback targets remain usable'
+rm -f "${tmp_dir}/invalid_config"
 
 route_runtime=${tmp_dir}/route-change-run
 route_state=${tmp_dir}/route-change-state/connectivity.state

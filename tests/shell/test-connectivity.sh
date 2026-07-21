@@ -78,6 +78,10 @@ EOF
 cat >"${mock_bin}/ip" <<'EOF'
 #!/bin/sh
 device=wwan0
+[ ! -f "${MOCK_STATE_DIR}/route_change" ] || {
+	phase=$(sed -n '1p' "${MOCK_STATE_DIR}/phase")
+	[ "${phase}" -lt 1 ] || device=ethwan0
+}
 [ ! -s "${MOCK_STATE_DIR}/active_device" ] || device=$(sed -n '1p' "${MOCK_STATE_DIR}/active_device")
 printf 'default via 192.0.2.1 dev %s metric 10\n' "${device}"
 EOF
@@ -112,7 +116,7 @@ assert_contains "${status}" '"running":true' 'monitor status'
 assert_contains "${status}" '"observed_seconds":40' 'router-on denominator'
 assert_contains "${status}" '"probe_age_seconds":0,"probe_stale_after_seconds":21,"probe_stale":false,"rolling_window_seconds":86400' 'probe freshness contract'
 assert_contains "${status}" '"coverage_24h_seconds":40,"coverage_24h_percent":0.04,"coverage_sufficient":false' 'partial observation coverage'
-assert_contains "${status}" '"routing":{"active_uplink":"wwan","active_device":"wwan0","active_internet_up":true,"backup_uplink":"ethwan","backup_internet_up":false,"online_uplinks":1,"redundancy_verified":false}' 'active route without verified backup'
+assert_contains "${status}" '"routing":{"active_uplink":"wwan","active_device":"wwan0","active_internet_up":true,"backup_uplink":"ethwan","backup_internet_up":false,"online_uplinks":1,"redundancy_verified":false,"changes_since_reset":0,"last_changed_at":0},"route_changes":[]' 'active route without verified backup'
 assert_contains "${status}" '"overall":{"link_up":1,"internet_up":1,"failure_reason":"none","link_up_seconds":20,"current_link_seconds":10,"current_internet_seconds":10,"disconnects":1,"reconnects":1,"last_disconnect_at":1700000020,"last_reconnect_at":1700000030' 'overall transition and current-session metrics'
 assert_contains "${status}" '"internet_up_seconds":20,"internet_percent":50.00,"percentage_basis":"router_time"' 'overall router-time availability'
 assert_contains "${status}" '"observed_24h_seconds":40,"internet_24h_seconds":20,"internet_24h_percent":50.00,"outages_24h":1' 'overall rolling service-impact metrics'
@@ -157,8 +161,23 @@ PATH="${mock_bin}:${PATH}" MOCK_STATE_DIR="${tmp_dir}" TR_CONNECTIVITY_RUNTIME_D
 TR_CONNECTIVITY_STATE_FILE="${redundant_state}" TR_CONNECTIVITY_BOOT_ID_FILE="${tmp_dir}/boot_id" \
 TR_CONNECTIVITY_UPTIME_FILE="${tmp_dir}/uptime" TR_CONNECTIVITY_MAX_LOOPS=1 "${utility}" run
 redundant_status=$(TR_CONNECTIVITY_RUNTIME_DIR="${redundant_runtime}" "${utility}" status)
-assert_contains "${redundant_status}" '"routing":{"active_uplink":"ethwan","active_device":"ethwan0","active_internet_up":true,"backup_uplink":"wwan","backup_internet_up":true,"online_uplinks":2,"redundancy_verified":true}' 'active route with verified backup'
+assert_contains "${redundant_status}" '"routing":{"active_uplink":"ethwan","active_device":"ethwan0","active_internet_up":true,"backup_uplink":"wwan","backup_internet_up":true,"online_uplinks":2,"redundancy_verified":true,"changes_since_reset":0,"last_changed_at":0}' 'active route with verified backup'
 rm -f "${tmp_dir}/active_device" "${tmp_dir}/ethwan_up"
+
+route_runtime=${tmp_dir}/route-change-run
+route_state=${tmp_dir}/route-change-state/connectivity.state
+mkdir -p "${route_runtime}"
+printf '10.00 0.00\n' >"${tmp_dir}/uptime"
+printf '0\n' >"${tmp_dir}/phase"
+touch "${tmp_dir}/ethwan_up" "${tmp_dir}/route_change"
+PATH="${mock_bin}:${PATH}" MOCK_STATE_DIR="${tmp_dir}" TR_CONNECTIVITY_RUNTIME_DIR="${route_runtime}" \
+TR_CONNECTIVITY_STATE_FILE="${route_state}" TR_CONNECTIVITY_BOOT_ID_FILE="${tmp_dir}/boot_id" \
+TR_CONNECTIVITY_UPTIME_FILE="${tmp_dir}/uptime" TR_CONNECTIVITY_MAX_LOOPS=2 "${utility}" run
+route_status=$(TR_CONNECTIVITY_RUNTIME_DIR="${route_runtime}" "${utility}" status)
+assert_contains "${route_status}" '"active_uplink":"ethwan","active_device":"ethwan0"' 'route change active uplink'
+assert_contains "${route_status}" '"changes_since_reset":1,"last_changed_at":1700000020},"route_changes":[{"changed_at":1700000020,"from":"wwan","to":"ethwan"}]' 'route change status contract'
+grep -Fq $'1700000020\twwan\tethwan' "${route_state%/*}/connectivity.routes" || fail 'shutdown checkpoint is missing route history'
+rm -f "${tmp_dir}/ethwan_up" "${tmp_dir}/route_change"
 
 dns_runtime=${tmp_dir}/dns-failure-run
 dns_state=${tmp_dir}/dns-failure-state/connectivity.state
@@ -278,5 +297,6 @@ assert_contains "${reset_status}" '"disconnects":0,"reconnects":0' 'reset event 
 assert_contains "${reset_status}" '"outages":[]' 'reset outage history response'
 [[ ! -s "${reset_state%/*}/connectivity.history" ]] || fail 'reset did not clear persistent outage history'
 [[ ! -s "${reset_state%/*}/connectivity.window" ]] || fail 'reset did not clear persistent rolling metrics'
+[[ ! -s "${reset_state%/*}/connectivity.routes" ]] || fail 'reset did not clear persistent route history'
 
 printf '%s\n' 'PASS: connectivity monitoring, probing, event counts, and persistence'

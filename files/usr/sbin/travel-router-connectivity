@@ -9,6 +9,7 @@ STATUS_FILE=${RUNTIME_DIR}/status.json
 LIVE_FILE=${RUNTIME_DIR}/live.state
 LIVE_HISTORY_FILE=${RUNTIME_DIR}/history.tsv
 LIVE_WINDOW_FILE=${RUNTIME_DIR}/window.tsv
+LIVE_ROUTE_FILE=${RUNTIME_DIR}/routes.tsv
 PID_FILE=${RUNTIME_DIR}/monitor.pid
 RESET_FILE=${RUNTIME_DIR}/reset.request
 EVENT_DIR=${RUNTIME_DIR}/events
@@ -17,7 +18,9 @@ UPTIME_FILE=${TR_CONNECTIVITY_UPTIME_FILE:-/proc/uptime}
 MAX_LOOPS=${TR_CONNECTIVITY_MAX_LOOPS:-0}
 HISTORY_FILE=${TR_CONNECTIVITY_HISTORY_FILE:-${PERSISTENT_FILE%/*}/connectivity.history}
 WINDOW_FILE=${TR_CONNECTIVITY_WINDOW_FILE:-${PERSISTENT_FILE%/*}/connectivity.window}
+ROUTE_FILE=${TR_CONNECTIVITY_ROUTE_FILE:-${PERSISTENT_FILE%/*}/connectivity.routes}
 HISTORY_LIMIT=20
+ROUTE_LIMIT=20
 WINDOW_SECONDS=86400
 WINDOW_BUCKET_SECONDS=900
 WINDOW_BUCKET_LIMIT=96
@@ -81,6 +84,9 @@ initialize_state() {
 	boot_id=''
 	active_uplink=none
 	active_device=''
+	route_initialized=0
+	route_changes=0
+	last_route_change_at=0
 	active_internet=false
 	backup_uplink=none
 	backup_internet=false
@@ -116,12 +122,18 @@ load_state() {
 			case "${value}" in *[!A-Fa-f0-9-]*|'') continue ;; esac
 			boot_id=${value}
 			;;
-		period_started_at|observed_seconds|last_probe_at|last_mono|checkpoint_mono|\
+		period_started_at|observed_seconds|last_probe_at|last_mono|checkpoint_mono|route_initialized|route_changes|last_route_change_at|\
 		overall_link|overall_ever|overall_link_since|overall_up_seconds|overall_disconnects|overall_reconnects|overall_internet|overall_internet_since|overall_internet_ever|overall_outage_since|overall_outage_started_at|overall_internet_seconds|overall_last_disconnect_at|overall_last_reconnect_at|overall_last_outage_seconds|\
 		wwan_link|wwan_ever|wwan_link_since|wwan_up_seconds|wwan_disconnects|wwan_reconnects|wwan_internet|wwan_internet_since|wwan_internet_ever|wwan_outage_since|wwan_outage_started_at|wwan_internet_seconds|wwan_last_disconnect_at|wwan_last_reconnect_at|wwan_last_outage_seconds|\
 		ethwan_link|ethwan_ever|ethwan_link_since|ethwan_up_seconds|ethwan_disconnects|ethwan_reconnects|ethwan_internet|ethwan_internet_since|ethwan_internet_ever|ethwan_outage_since|ethwan_outage_started_at|ethwan_internet_seconds|ethwan_last_disconnect_at|ethwan_last_reconnect_at|ethwan_last_outage_seconds)
 			is_uint "${value}" || continue
 			set_value "${key}" "${value}"
+			;;
+		active_uplink)
+			case "${value}" in none|wwan|ethwan|other) active_uplink=${value} ;; esac
+			;;
+		active_device)
+			case "${value}" in *[!A-Za-z0-9_.:-]*) continue ;; *) active_device=${value} ;; esac
 			;;
 		overall_failure_reason|overall_outage_reason|wwan_failure_reason|wwan_outage_reason|ethwan_failure_reason|ethwan_outage_reason)
 			case "${value}" in ''|*[!a-z0-9_]*) continue ;; esac
@@ -141,6 +153,8 @@ write_state() {
 		printf 'period_started_at=%s\n' "${period_started_at}"
 		printf 'observed_seconds=%s\n' "${observed_seconds}"
 		printf 'last_probe_at=%s\n' "${last_probe_at}"
+		printf 'route_changes=%s\n' "${route_changes}"
+		printf 'last_route_change_at=%s\n' "${last_route_change_at}"
 		for scope in overall wwan ethwan; do
 			for field in ever up_seconds disconnects reconnects internet_ever internet_seconds last_disconnect_at last_reconnect_at last_outage_seconds; do
 				key=${scope}_${field}
@@ -151,6 +165,9 @@ write_state() {
 			printf 'boot_id=%s\n' "${boot_id}"
 			printf 'last_mono=%s\n' "${last_mono}"
 			printf 'checkpoint_mono=%s\n' "${checkpoint_mono}"
+			printf 'route_initialized=%s\n' "${route_initialized}"
+			printf 'active_uplink=%s\n' "${active_uplink}"
+			printf 'active_device=%s\n' "${active_device}"
 			for scope in overall wwan ethwan; do
 				for field in link link_since internet internet_since outage_since outage_started_at outage_reason failure_reason; do
 					key=${scope}_${field}
@@ -165,7 +182,7 @@ write_state() {
 
 write_checkpoint() {
 	write_state "${PERSISTENT_FILE}" 0 || return 1
-	mkdir -p "${HISTORY_FILE%/*}" "${WINDOW_FILE%/*}" || return 1
+	mkdir -p "${HISTORY_FILE%/*}" "${WINDOW_FILE%/*}" "${ROUTE_FILE%/*}" || return 1
 	temporary=${HISTORY_FILE}.tmp.$$
 	if [ -s "${LIVE_HISTORY_FILE}" ]; then
 		head -n "${HISTORY_LIMIT}" "${LIVE_HISTORY_FILE}" >"${temporary}" || return 1
@@ -182,6 +199,14 @@ write_checkpoint() {
 	fi
 	chmod 0600 "${temporary}"
 	mv "${temporary}" "${WINDOW_FILE}"
+	temporary=${ROUTE_FILE}.tmp.$$
+	if [ -s "${LIVE_ROUTE_FILE}" ]; then
+		head -n "${ROUTE_LIMIT}" "${LIVE_ROUTE_FILE}" >"${temporary}" || return 1
+	else
+		: >"${temporary}" || return 1
+	fi
+	chmod 0600 "${temporary}"
+	mv "${temporary}" "${ROUTE_FILE}"
 }
 
 percentage() {
@@ -209,6 +234,21 @@ append_history() {
 	} >"${temporary}" || return 1
 	head -n "${HISTORY_LIMIT}" "${temporary}" >"${trimmed}" || return 1
 	mv "${trimmed}" "${LIVE_HISTORY_FILE}"
+	rm -f "${temporary}"
+}
+
+append_route_change() {
+	changed_at=$1
+	from_uplink=$2
+	to_uplink=$3
+	temporary=${LIVE_ROUTE_FILE}.tmp.$$
+	trimmed=${LIVE_ROUTE_FILE}.trimmed.$$
+	{
+		printf '%s\t%s\t%s\n' "${changed_at}" "${from_uplink}" "${to_uplink}"
+		[ ! -s "${LIVE_ROUTE_FILE}" ] || cat "${LIVE_ROUTE_FILE}"
+	} >"${temporary}" || return 1
+	head -n "${ROUTE_LIMIT}" "${temporary}" >"${trimmed}" || return 1
+	mv "${trimmed}" "${LIVE_ROUTE_FILE}"
 	rm -f "${temporary}"
 }
 
@@ -340,6 +380,20 @@ write_timeline_json() {
 	done
 }
 
+write_route_changes_json() {
+	separator=''
+	[ -s "${LIVE_ROUTE_FILE}" ] || return 0
+	while IFS="$(printf '\t')" read -r changed_at from_uplink to_uplink; do
+		is_uint "${changed_at}" || continue
+		case "${from_uplink}:${to_uplink}" in
+		none:none|none:wwan|none:ethwan|none:other|wwan:none|wwan:ethwan|wwan:other|ethwan:none|ethwan:wwan|ethwan:other|other:none|other:wwan|other:ethwan) ;;
+		*) continue ;;
+		esac
+		printf '%s{"changed_at":%s,"from":"%s","to":"%s"}' "${separator}" "${changed_at}" "${from_uplink}" "${to_uplink}"
+		separator=','
+	done <"${LIVE_ROUTE_FILE}"
+}
+
 write_status() {
 	temporary=${STATUS_FILE}.tmp.$$
 	generated_at=$(epoch_now)
@@ -356,9 +410,11 @@ write_status() {
 	coverage_percent=$(percentage "${coverage_seconds}" "${WINDOW_SECONDS}")
 	if [ "${coverage_seconds}" -ge "${MIN_COVERAGE_SECONDS}" ]; then coverage_sufficient=true; else coverage_sufficient=false; fi
 	{
-		printf '{"running":true,"generated_at":%s,"period_started_at":%s,"observed_seconds":%s,"last_probe_at":%s,"probe_age_seconds":%s,"probe_stale_after_seconds":%s,"probe_stale":%s,"rolling_window_seconds":%s,"coverage_24h_seconds":%s,"coverage_24h_percent":%s,"coverage_sufficient":%s,"routing":{"active_uplink":"%s","active_device":"%s","active_internet_up":%s,"backup_uplink":"%s","backup_internet_up":%s,"online_uplinks":%s,"redundancy_verified":%s},"scopes":{' \
+		printf '{"running":true,"generated_at":%s,"period_started_at":%s,"observed_seconds":%s,"last_probe_at":%s,"probe_age_seconds":%s,"probe_stale_after_seconds":%s,"probe_stale":%s,"rolling_window_seconds":%s,"coverage_24h_seconds":%s,"coverage_24h_percent":%s,"coverage_sufficient":%s,"routing":{"active_uplink":"%s","active_device":"%s","active_internet_up":%s,"backup_uplink":"%s","backup_internet_up":%s,"online_uplinks":%s,"redundancy_verified":%s,"changes_since_reset":%s,"last_changed_at":%s},"route_changes":[' \
 			"${generated_at}" "${period_started_at}" "${observed_seconds}" "${last_probe_at}" "${probe_age}" "${probe_stale_after}" "${probe_stale}" "${WINDOW_SECONDS}" \
-			"${coverage_seconds}" "${coverage_percent}" "${coverage_sufficient}" "${active_uplink}" "${active_device}" "${active_internet}" "${backup_uplink}" "${backup_internet}" "${online_uplinks}" "${redundancy_verified}"
+			"${coverage_seconds}" "${coverage_percent}" "${coverage_sufficient}" "${active_uplink}" "${active_device}" "${active_internet}" "${backup_uplink}" "${backup_internet}" "${online_uplinks}" "${redundancy_verified}" "${route_changes}" "${last_route_change_at}"
+		write_route_changes_json
+		printf '],"scopes":{'
 		separator=''
 		for scope in overall wwan ethwan; do
 			link=$(get_value "${scope}_link")
@@ -491,18 +547,28 @@ interface_device() {
 }
 
 refresh_route_status() {
-	active_uplink=none
-	active_device=$(ip -4 route show default 2>/dev/null | sed -n '1{s/.* dev \([^ ]*\).*/\1/p;}')
-	case "${active_device}" in ''|*[!A-Za-z0-9_.:-]*) active_device='' ;; esac
+	previous_uplink=${active_uplink}
+	detected_uplink=none
+	detected_device=$(ip -4 route show default 2>/dev/null | sed -n '1{s/.* dev \([^ ]*\).*/\1/p;}')
+	case "${detected_device}" in ''|*[!A-Za-z0-9_.:-]*) detected_device='' ;; esac
 	wwan_device=$(interface_device wwan) || wwan_device=''
 	ethwan_device=$(interface_device ethwan) || ethwan_device=''
-	if [ -n "${active_device}" ] && [ "${active_device}" = "${wwan_device}" ]; then
-		active_uplink=wwan
-	elif [ -n "${active_device}" ] && [ "${active_device}" = "${ethwan_device}" ]; then
-		active_uplink=ethwan
-	elif [ -n "${active_device}" ]; then
-		active_uplink=other
+	if [ -n "${detected_device}" ] && [ "${detected_device}" = "${wwan_device}" ]; then
+		detected_uplink=wwan
+	elif [ -n "${detected_device}" ] && [ "${detected_device}" = "${ethwan_device}" ]; then
+		detected_uplink=ethwan
+	elif [ -n "${detected_device}" ]; then
+		detected_uplink=other
 	fi
+	if [ "${route_initialized}" -eq 1 ] && [ "${previous_uplink}" != "${detected_uplink}" ]; then
+		changed_at=$(epoch_now)
+		route_changes=$((route_changes + 1))
+		last_route_change_at=${changed_at}
+		append_route_change "${changed_at}" "${previous_uplink}" "${detected_uplink}" || log 'unable to append route change history'
+	fi
+	route_initialized=1
+	active_uplink=${detected_uplink}
+	active_device=${detected_device}
 
 	wwan_online=$(get_value wwan_internet)
 	ethwan_online=$(get_value ethwan_internet)
@@ -710,6 +776,8 @@ reset_state() {
 	period_started_at=$(epoch_now)
 	observed_seconds=0
 	last_probe_at=0
+	route_changes=0
+	last_route_change_at=0
 	for scope in overall wwan ethwan; do
 		link=$(get_value "${scope}_link")
 		internet=$(get_value "${scope}_internet")
@@ -728,6 +796,7 @@ reset_state() {
 	done
 	: >"${LIVE_HISTORY_FILE}"
 	: >"${LIVE_WINDOW_FILE}"
+	: >"${LIVE_ROUTE_FILE}"
 	checkpoint_mono=${last_mono}
 	rm -f "${RESET_FILE}"
 	write_checkpoint || log 'unable to persist reset statistics'
@@ -746,7 +815,7 @@ shutdown_monitor() {
 
 run_monitor() {
 	umask 077
-	mkdir -p "${RUNTIME_DIR}" "${EVENT_DIR}" "${PERSISTENT_FILE%/*}" "${HISTORY_FILE%/*}" "${WINDOW_FILE%/*}" || exit 1
+	mkdir -p "${RUNTIME_DIR}" "${EVENT_DIR}" "${PERSISTENT_FILE%/*}" "${HISTORY_FILE%/*}" "${WINDOW_FILE%/*}" "${ROUTE_FILE%/*}" || exit 1
 	printf '%s\n' "$$" >"${PID_FILE}"
 	trap 'touch "${RESET_FILE}"' USR1
 	trap 'shutdown_monitor' TERM INT
@@ -767,6 +836,7 @@ run_monitor() {
 	if [ "${same_boot}" -eq 0 ]; then
 		if [ -s "${HISTORY_FILE}" ]; then head -n "${HISTORY_LIMIT}" "${HISTORY_FILE}" >"${LIVE_HISTORY_FILE}"; else : >"${LIVE_HISTORY_FILE}"; fi
 		if [ -s "${WINDOW_FILE}" ]; then head -n "${WINDOW_BUCKET_LIMIT}" "${WINDOW_FILE}" >"${LIVE_WINDOW_FILE}"; else : >"${LIVE_WINDOW_FILE}"; fi
+		if [ -s "${ROUTE_FILE}" ]; then head -n "${ROUTE_LIMIT}" "${ROUTE_FILE}" >"${LIVE_ROUTE_FILE}"; else : >"${LIVE_ROUTE_FILE}"; fi
 	fi
 	boot_id=${current_boot_id}
 	now=$(monotonic_now)

@@ -78,6 +78,13 @@ initialize_state() {
 	last_mono=0
 	checkpoint_mono=0
 	boot_id=''
+	active_uplink=none
+	active_device=''
+	active_internet=false
+	backup_uplink=none
+	backup_internet=false
+	online_uplinks=0
+	redundancy_verified=false
 	for scope in overall wwan ethwan; do
 		set_value "${scope}_link" 0
 		set_value "${scope}_ever" 0
@@ -321,8 +328,9 @@ write_status() {
 	fi
 	calculate_window_metrics
 	{
-		printf '{"running":true,"generated_at":%s,"period_started_at":%s,"observed_seconds":%s,"last_probe_at":%s,"probe_age_seconds":%s,"probe_stale_after_seconds":%s,"probe_stale":%s,"rolling_window_seconds":%s,"scopes":{' \
-			"${generated_at}" "${period_started_at}" "${observed_seconds}" "${last_probe_at}" "${probe_age}" "${probe_stale_after}" "${probe_stale}" "${WINDOW_SECONDS}"
+		printf '{"running":true,"generated_at":%s,"period_started_at":%s,"observed_seconds":%s,"last_probe_at":%s,"probe_age_seconds":%s,"probe_stale_after_seconds":%s,"probe_stale":%s,"rolling_window_seconds":%s,"routing":{"active_uplink":"%s","active_device":"%s","active_internet_up":%s,"backup_uplink":"%s","backup_internet_up":%s,"online_uplinks":%s,"redundancy_verified":%s},"scopes":{' \
+			"${generated_at}" "${period_started_at}" "${observed_seconds}" "${last_probe_at}" "${probe_age}" "${probe_stale_after}" "${probe_stale}" "${WINDOW_SECONDS}" \
+			"${active_uplink}" "${active_device}" "${active_internet}" "${backup_uplink}" "${backup_internet}" "${online_uplinks}" "${redundancy_verified}"
 		separator=''
 		for scope in overall wwan ethwan; do
 			link=$(get_value "${scope}_link")
@@ -443,6 +451,48 @@ load_config() {
 interface_is_up() {
 	interface=$1
 	[ "$(ifstatus "${interface}" 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null)" = true ]
+}
+
+interface_device() {
+	interface=$1
+	device=$(ifstatus "${interface}" 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null)
+	case "${device}" in ''|*[!A-Za-z0-9_.:-]*) return 1 ;; esac
+	printf '%s\n' "${device}"
+}
+
+refresh_route_status() {
+	active_uplink=none
+	active_device=$(ip -4 route show default 2>/dev/null | sed -n '1{s/.* dev \([^ ]*\).*/\1/p;}')
+	case "${active_device}" in ''|*[!A-Za-z0-9_.:-]*) active_device='' ;; esac
+	wwan_device=$(interface_device wwan) || wwan_device=''
+	ethwan_device=$(interface_device ethwan) || ethwan_device=''
+	if [ -n "${active_device}" ] && [ "${active_device}" = "${wwan_device}" ]; then
+		active_uplink=wwan
+	elif [ -n "${active_device}" ] && [ "${active_device}" = "${ethwan_device}" ]; then
+		active_uplink=ethwan
+	elif [ -n "${active_device}" ]; then
+		active_uplink=other
+	fi
+
+	wwan_online=$(get_value wwan_internet)
+	ethwan_online=$(get_value ethwan_internet)
+	online_uplinks=$((wwan_online + ethwan_online))
+	active_internet=false
+	backup_uplink=none
+	backup_internet=false
+	case "${active_uplink}" in
+	wwan)
+		[ "${wwan_online}" -eq 0 ] || active_internet=true
+		backup_uplink=ethwan
+		[ "${ethwan_online}" -eq 0 ] || backup_internet=true
+		;;
+	ethwan)
+		[ "${ethwan_online}" -eq 0 ] || active_internet=true
+		backup_uplink=wwan
+		[ "${wwan_online}" -eq 0 ] || backup_internet=true
+		;;
+	esac
+	if [ "${online_uplinks}" -gt 1 ]; then redundancy_verified=true; else redundancy_verified=false; fi
 }
 
 set_internet() {
@@ -607,6 +657,7 @@ run_probes() {
 		overall_reason=$(get_value ethwan_failure_reason)
 	fi
 	set_internet overall "${overall_state}" "${overall_reason}"
+	refresh_route_status
 	last_probe_at=$(epoch_now)
 }
 

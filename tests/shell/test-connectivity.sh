@@ -35,7 +35,7 @@ phase=$(sed -n '1p' "${MOCK_STATE_DIR}/phase")
 case "$1:${phase}" in
 wwan:1) up=false ;;
 wwan:*) up=true ;;
-ethwan:*) up=false ;;
+ethwan:*) if [ -f "${MOCK_STATE_DIR}/ethwan_up" ]; then up=true; else up=false; fi ;;
 esac
 printf 'up=%s\nl3_device=%s0\ndns=192.0.2.53\n' "${up}" "$1"
 EOF
@@ -75,6 +75,13 @@ cat >"${mock_bin}/logger" <<'EOF'
 exit 0
 EOF
 
+cat >"${mock_bin}/ip" <<'EOF'
+#!/bin/sh
+device=wwan0
+[ ! -s "${MOCK_STATE_DIR}/active_device" ] || device=$(sed -n '1p' "${MOCK_STATE_DIR}/active_device")
+printf 'default via 192.0.2.1 dev %s metric 10\n' "${device}"
+EOF
+
 cat >"${mock_bin}/date" <<'EOF'
 #!/bin/sh
 uptime=$(cut -d. -f1 "${MOCK_STATE_DIR}/uptime")
@@ -104,6 +111,7 @@ status=$(TR_CONNECTIVITY_RUNTIME_DIR="${runtime_dir}" "${utility}" status)
 assert_contains "${status}" '"running":true' 'monitor status'
 assert_contains "${status}" '"observed_seconds":40' 'router-on denominator'
 assert_contains "${status}" '"probe_age_seconds":0,"probe_stale_after_seconds":21,"probe_stale":false,"rolling_window_seconds":86400' 'probe freshness contract'
+assert_contains "${status}" '"routing":{"active_uplink":"wwan","active_device":"wwan0","active_internet_up":true,"backup_uplink":"ethwan","backup_internet_up":false,"online_uplinks":1,"redundancy_verified":false}' 'active route without verified backup'
 assert_contains "${status}" '"overall":{"link_up":1,"internet_up":1,"failure_reason":"none","link_up_seconds":20,"current_link_seconds":10,"current_internet_seconds":10,"disconnects":1,"reconnects":1,"last_disconnect_at":1700000020,"last_reconnect_at":1700000030' 'overall transition and current-session metrics'
 assert_contains "${status}" '"internet_up_seconds":20,"internet_percent":50.00,"percentage_basis":"router_time"' 'overall router-time availability'
 assert_contains "${status}" '"observed_24h_seconds":40,"internet_24h_seconds":20,"internet_24h_percent":50.00,"outages_24h":1' 'overall rolling service-impact metrics'
@@ -133,6 +141,20 @@ restart_status=$(TR_CONNECTIVITY_RUNTIME_DIR="${runtime_dir}" "${utility}" statu
 assert_contains "${restart_status}" '"current_link_seconds":10' 'current connection duration after service restart'
 assert_contains "${restart_status}" '"current_internet_seconds":10' 'verified connection duration after service restart'
 assert_contains "${restart_status}" '"observed_seconds":40' 'service restart must not double-count router time'
+
+redundant_runtime=${tmp_dir}/redundant-run
+redundant_state=${tmp_dir}/redundant-state/connectivity.state
+mkdir -p "${redundant_runtime}"
+printf '10.00 0.00\n' >"${tmp_dir}/uptime"
+printf '0\n' >"${tmp_dir}/phase"
+printf 'ethwan0\n' >"${tmp_dir}/active_device"
+touch "${tmp_dir}/ethwan_up"
+PATH="${mock_bin}:${PATH}" MOCK_STATE_DIR="${tmp_dir}" TR_CONNECTIVITY_RUNTIME_DIR="${redundant_runtime}" \
+TR_CONNECTIVITY_STATE_FILE="${redundant_state}" TR_CONNECTIVITY_BOOT_ID_FILE="${tmp_dir}/boot_id" \
+TR_CONNECTIVITY_UPTIME_FILE="${tmp_dir}/uptime" TR_CONNECTIVITY_MAX_LOOPS=1 "${utility}" run
+redundant_status=$(TR_CONNECTIVITY_RUNTIME_DIR="${redundant_runtime}" "${utility}" status)
+assert_contains "${redundant_status}" '"routing":{"active_uplink":"ethwan","active_device":"ethwan0","active_internet_up":true,"backup_uplink":"wwan","backup_internet_up":true,"online_uplinks":2,"redundancy_verified":true}' 'active route with verified backup'
+rm -f "${tmp_dir}/active_device" "${tmp_dir}/ethwan_up"
 
 dns_runtime=${tmp_dir}/dns-failure-run
 dns_state=${tmp_dir}/dns-failure-state/connectivity.state

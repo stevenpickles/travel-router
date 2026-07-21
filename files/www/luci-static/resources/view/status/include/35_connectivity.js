@@ -42,6 +42,35 @@ function stateLabel(active, good, bad, title) {
 	}, [ active ? good : bad ]);
 }
 
+function statusLabel(text, style, title) {
+	return E('span', {
+		'class': 'label ' + style,
+		'style': 'display:inline-block;min-width:6em;text-align:center',
+		'title': title || ''
+	}, [ text ]);
+}
+
+function probeAge(data) {
+	if (!data.last_probe_at)
+		return null;
+	return Math.max(0, Math.floor(Date.now() / 1000) - Number(data.last_probe_at));
+}
+
+function probeIsStale(data) {
+	var age = probeAge(data);
+	return !!data.probe_stale || (age != null && age > Number(data.probe_stale_after_seconds || 0));
+}
+
+function summaryCard(title, value, detail) {
+	return E('div', {
+		'style': 'flex:1 1 12em;min-width:12em;border:1px solid var(--border-color-medium, #ccc);border-radius:.35em;padding:.9em 1em'
+	}, [
+		E('div', { 'class': 'cbi-section-descr' }, [ title ]),
+		E('div', { 'style': 'font-size:1.55em;font-weight:600;line-height:1.5;min-height:1.5em' }, [ value ]),
+		E('div', { 'class': 'cbi-section-descr' }, [ detail ])
+	]);
+}
+
 return baseclass.extend({
 	title: _('Upstream Connectivity'),
 
@@ -90,46 +119,102 @@ return baseclass.extend({
 			wwan: _('Wi-Fi (wwan)'),
 			ethwan: _('Ethernet (ethwan)')
 		};
+		var overall = data.scopes.overall || {};
+		var stale = probeIsStale(data);
+		var age = probeAge(data);
+		var internetNow;
+		var internetDetail;
+		if (!data.last_probe_at) {
+			internetNow = statusLabel(_('Waiting'), 'notice');
+			internetDetail = _('No DNS and web probe has completed yet');
+		}
+		else if (stale) {
+			internetNow = statusLabel(_('Stale'), 'notice');
+			internetDetail = _('Last result was %s ago').format(formatDuration(age));
+		}
+		else {
+			internetNow = stateLabel(overall.internet_up, _('Online'), _('Offline'), reasonLabel(overall.failure_reason));
+			internetDetail = reasonLabel(overall.failure_reason);
+		}
+		var currentInternet = stale || !overall.internet_up ? '—' : formatDuration(overall.current_internet_seconds);
+		var currentInternetDetail = stale
+			? _('Waiting for a fresh probe')
+			: (overall.internet_up
+				? _('Verified without interruption')
+				: (overall.current_outage_seconds
+					? _('Offline for %s').format(formatDuration(overall.current_outage_seconds))
+					: reasonLabel(overall.failure_reason)));
+		var outageDetail = overall.current_outage_seconds
+			? _('Ongoing router-wide outage: %s').format(formatDuration(overall.current_outage_seconds))
+			: (overall.last_outage_seconds
+				? _('Last router-wide outage: %s').format(formatDuration(overall.last_outage_seconds))
+				: _('Uplink-only failures are excluded'));
+		var cards = E('div', {
+			'style': 'display:flex;flex-wrap:wrap;gap:.75em;margin:.75em 0 1em'
+		}, [
+			summaryCard(_('Internet now'), internetNow, internetDetail),
+			summaryCard(_('Availability · last 24 hours'), formatPercentage(overall.internet_24h_percent),
+				_('%s observed; %s since reset').format(formatDuration(overall.observed_24h_seconds), formatPercentage(overall.internet_percent))),
+			summaryCard(_('Router-wide outages · last 24 hours'), String(overall.outages_24h || 0), outageDetail),
+			summaryCard(_('Uninterrupted internet'), currentInternet, currentInternetDetail)
+		]);
 		var rows = [
 			E('tr', { 'class': 'tr table-titles' }, [
-				E('th', { 'class': 'th left' }, [ _('Upstream') ]),
-				E('th', { 'class': 'th center' }, [ _('Link') ]),
-				E('th', { 'class': 'th center' }, [ _('Internet') ]),
-				E('th', { 'class': 'th right' }, [ _('Current connection') ]),
-				E('th', { 'class': 'th right' }, [ _('Total connected') ]),
-				E('th', { 'class': 'th right' }, [ _('Disconnects / reconnects') ]),
-				E('th', { 'class': 'th right' }, [ _('Last outage') ]),
-				E('th', { 'class': 'th right' }, [ _('Internet availability') ])
+				E('th', { 'class': 'th left' }, [ _('Uplink') ]),
+				E('th', { 'class': 'th left' }, [ _('Status') ]),
+				E('th', { 'class': 'th left' }, [ _('Current') ]),
+				E('th', { 'class': 'th right' }, [ _('Availability while linked') ]),
+				E('th', { 'class': 'th right' }, [ _('Since reset') ]),
+				E('th', { 'class': 'th right' }, [ _('History since reset') ])
 			])
 		];
 
-		[ 'overall', 'wwan', 'ethwan' ].forEach(function(scope) {
+		[ 'wwan', 'ethwan' ].forEach(function(scope) {
 			var stats = data.scopes[scope] || {};
 			var transition = stats.link_up ? stats.last_reconnect_at : stats.last_disconnect_at;
 			var transitionTitle = transition
 				? (stats.link_up ? _('Last reconnected: %s') : _('Last disconnected: %s')).format(formatDate(transition))
 				: _('No recorded link transition');
-			var basisTitle = stats.percentage_basis == 'router_time'
-				? _('Verified internet time divided by all router-on time since reset')
-				: _('Verified internet time divided by this upstream’s link-up time');
-			var outage = stats.current_outage_seconds
-				? _('Ongoing: %s').format(formatDuration(stats.current_outage_seconds))
-				: (stats.last_outage_seconds ? formatDuration(stats.last_outage_seconds) : '—');
+			var current = stale
+				? _('Probe result is stale')
+				: (stats.internet_up
+					? _('Online for %s').format(formatDuration(stats.current_internet_seconds))
+					: (stats.current_outage_seconds
+						? _('Offline for %s').format(formatDuration(stats.current_outage_seconds))
+						: reasonLabel(stats.failure_reason)));
+			var windowDetail = stats.observed_24h_seconds
+				? _('%s linked; %d outages').format(formatDuration(stats.observed_24h_seconds), stats.outages_24h || 0)
+				: _('No link time in this window');
+			var lastOutage = stats.last_outage_seconds
+				? _('Last outage: %s').format(formatDuration(stats.last_outage_seconds))
+				: _('No completed outage recorded');
 			rows.push(E('tr', { 'class': 'tr' }, [
 				E('td', { 'class': 'td left' }, [ labels[scope] ]),
-				E('td', { 'class': 'td center' }, [
-					stateLabel(stats.link_up, _('Connected'), _('Disconnected'), transitionTitle)
+				E('td', { 'class': 'td left' }, [
+					stateLabel(stats.link_up, _('Connected'), _('Disconnected'), transitionTitle),
+					' ',
+					stale
+						? statusLabel(_('Stale'), 'notice')
+						: stateLabel(stats.internet_up, _('Online'), _('Offline'), reasonLabel(stats.failure_reason)),
+					E('div', { 'class': 'cbi-section-descr', 'style': 'margin-top:.25em' }, [ stale ? _('Internet result needs refresh') : reasonLabel(stats.failure_reason) ])
 				]),
-				E('td', { 'class': 'td center' }, [
-					stateLabel(stats.internet_up, _('Online'), _('Offline'), reasonLabel(stats.failure_reason)),
-					E('div', { 'class': 'cbi-section-descr', 'style': 'margin-top:.25em' }, [ reasonLabel(stats.failure_reason) ])
+				E('td', { 'class': 'td left' }, [
+					current,
+					E('div', { 'class': 'cbi-section-descr' }, [ stats.link_up
+						? _('Link connected for %s').format(formatDuration(stats.current_link_seconds))
+						: _('Link is disconnected') ])
 				]),
-				E('td', { 'class': 'td right' }, [ stats.link_up ? formatDuration(stats.current_link_seconds) : '—' ]),
-				E('td', { 'class': 'td right' }, [ formatDuration(stats.link_up_seconds) ]),
-				E('td', { 'class': 'td right' }, [ '%d / %d'.format(stats.disconnects || 0, stats.reconnects || 0) ]),
-				E('td', { 'class': 'td right' }, [ outage ]),
 				E('td', { 'class': 'td right' }, [
-					E('span', { 'title': basisTitle }, [ formatPercentage(stats.internet_percent) ])
+					formatPercentage(stats.internet_24h_percent),
+					E('div', { 'class': 'cbi-section-descr' }, [ windowDetail ])
+				]),
+				E('td', { 'class': 'td right' }, [
+					formatPercentage(stats.internet_percent),
+					E('div', { 'class': 'cbi-section-descr' }, [ _('%s total link time').format(formatDuration(stats.link_up_seconds)) ])
+				]),
+				E('td', { 'class': 'td right' }, [
+					_('%d disconnects / %d reconnects').format(stats.disconnects || 0, stats.reconnects || 0),
+					E('div', { 'class': 'cbi-section-descr' }, [ lastOutage ])
 				])
 			]));
 		});
@@ -138,6 +223,7 @@ return baseclass.extend({
 			E('tr', { 'class': 'tr table-titles' }, [
 				E('th', { 'class': 'th left' }, [ _('Started') ]),
 				E('th', { 'class': 'th left' }, [ _('Affected upstream') ]),
+				E('th', { 'class': 'th left' }, [ _('Impact') ]),
 				E('th', { 'class': 'th left' }, [ _('Cause') ]),
 				E('th', { 'class': 'th right' }, [ _('Duration') ]),
 				E('th', { 'class': 'th left' }, [ _('Recovered') ])
@@ -147,6 +233,9 @@ return baseclass.extend({
 			outageRows.push(E('tr', { 'class': 'tr' }, [
 				E('td', { 'class': 'td left' }, [ formatDate(outage.started_at) ]),
 				E('td', { 'class': 'td left' }, [ labels[outage.scope] || outage.scope ]),
+				E('td', { 'class': 'td left' }, [ outage.service_impact
+					? statusLabel(_('Router-wide'), 'warning', _('Clients lost verified internet access'))
+					: statusLabel(_('Uplink only'), 'notice', _('Another uplink may have preserved internet access')) ]),
 				E('td', { 'class': 'td left' }, [ reasonLabel(outage.reason) ]),
 				E('td', { 'class': 'td right' }, [ formatDuration(outage.duration_seconds) ]),
 				E('td', { 'class': 'td left' }, [ formatDate(outage.ended_at) ])
@@ -165,11 +254,20 @@ return baseclass.extend({
 					'click': ui.createHandlerFn(this, 'handleReset')
 				}, [ _('Reset statistics') ])
 			]),
+			cards,
+			stale
+				? E('div', { 'class': 'alert-message warning' }, [
+					_('Connectivity status is stale. The last completed DNS and web probe was %s ago.').format(formatDuration(age))
+				])
+				: E('p', { 'class': 'cbi-section-descr' }, [
+					data.last_probe_at
+						? _('Last DNS and web probe: %s.').format(formatDate(data.last_probe_at))
+						: _('Waiting for the first DNS and web probe.')
+				]),
+			E('h4', {}, [ _('Uplink details') ]),
 			E('table', { 'class': 'table' }, rows),
 			E('p', { 'class': 'cbi-section-descr' }, [
-				data.last_probe_at
-					? _('Last DNS and web probe: %s.').format(formatDate(data.last_probe_at))
-					: _('Waiting for the first DNS and web probe.')
+				_('Per-uplink availability is verified-internet time divided by that uplink’s link-up time. Overall availability uses router-on time.')
 			]),
 			E('h4', {}, [ _('Recent verified-internet outages') ]),
 			(data.outages || []).length

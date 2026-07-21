@@ -28,7 +28,7 @@ Pass criteria: LAN is `192.168.10.1/24`; DHCP is `.100–.249`; `eth0` belongs t
 8. Switch Ethernet LAN→WAN with rollback, then confirm from AP/serial; verify DHCP and Internet. Switch back, confirm, reboot, and verify persistence.
 9. Reboot repeatedly and unplug/replug each adapter individually; verify AP/station roles stay with the labeled MACs.
 10. Enable Travelmate, discover/save a test network, force loss/recovery, and verify reconnection. Test a consenting captive portal and confirm manual login works.
-11. On Status → Overview, verify connectivity uptime and event counts through Wi-Fi loss/recovery, Ethernet loss/recovery, and failover. Block DNS and the configured web canary independently, confirm both produce an offline sample, reboot to confirm persistence, and reset the period from LuCI.
+11. On Status → Overview, verify current/cumulative connection time and event counts through Wi-Fi loss/recovery, Ethernet loss/recovery, and failover. Confirm individual-upstream availability is **N/A** before its first link and thereafter uses link-up time, while overall availability uses router-on time. Block DNS and the configured web canary independently, then exercise a captive-portal response; confirm each shows the matching failure reason, ongoing/last duration, and a completed entry in the recent-outage table. Reboot to confirm persistence, create more than 20 completed outages to confirm the list is bounded, and reset from LuCI to confirm totals and history are cleared.
 
 Useful runtime commands:
 

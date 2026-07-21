@@ -96,16 +96,18 @@ Changes default to a 120-second rollback window. Moving the active management po
 
 ## Connectivity statistics
 
-LuCI's **Status → Overview** page reports overall, Wi-Fi, and Ethernet upstream status, cumulative connection uptime, disconnect and reconnect counts, and verified internet availability since the last reset. Powered-off time is excluded.
+LuCI's **Status → Overview** page reports overall, Wi-Fi, and Ethernet upstream status, current and cumulative connection time, disconnect/reconnect counts, outage duration and cause, and verified internet availability since the last reset. It also retains the 20 most recent completed outages. Powered-off time is excluded.
 
 The monitor requires both a DNS lookup and an HTTP response with the configured status code. Its defaults probe once per minute and use the captive-portal canary at `http://connectivitycheck.gstatic.com/generate_204`; redirects and unexpected responses are considered offline.
+
+Overall availability is verified-internet time divided by router-on time. Each individual upstream's availability is divided by the time that upstream had a link, so a deliberately unused interface does not lower its percentage; an interface that has never linked displays **N/A**. Failure labels distinguish a disconnected link, missing interface/device/DNS configuration, DNS failure, web timeout/failure, captive portal, and unexpected HTTP response.
 
 ```sh
 travel-router-connectivity status
 travel-router-connectivity reset
 ```
 
-Probe URL, DNS name, interval, timeout, expected response, checkpoint interval, and monitored interfaces are configurable in `/etc/config/travel_router`. Statistics are checkpointed hourly and on an orderly shutdown. An abrupt power loss can discard up to one hour of recent history.
+Probe URL, DNS name, interval, timeout, expected response, checkpoint interval, and monitored interfaces are configurable in `/etc/config/travel_router`. Statistics and outage history are checkpointed hourly and on an orderly shutdown, and both survive sysupgrade. An abrupt power loss can discard up to one hour of recent measurements. Resetting statistics also clears the completed-outage list.
 
 ## Security and recovery
 

@@ -12,4 +12,6 @@ Travelmate is installed and disabled. It is configured to use `wwan` only after 
 
 ## Connectivity measurement
 
-A procd-supervised monitor combines netifd state for `wwan` and `ethwan` with active DNS and HTTP probes. Link transitions drive uptime and disconnect/reconnect counters; probe results drive internet-availability time. Overall link and internet state remain available while either upstream qualifies, so switching between working upstreams does not create a router-wide outage. Live state stays in RAM and cumulative values are atomically checkpointed to persistent storage hourly and at orderly shutdown.
+A procd-supervised monitor combines netifd state for `wwan` and `ethwan` with active DNS and HTTP probes. Link transitions drive current/cumulative connection time and disconnect/reconnect counters; probe results drive internet-availability time and a reason-coded outage state. Overall link and internet state remain available while either upstream qualifies, so switching between working upstreams does not create a router-wide outage.
+
+Overall availability uses router-on time as its denominator. Per-interface availability uses only that interface's link-up time and remains undefined until it has linked, preventing a deliberately unused uplink from being reported as unreliable. Completed outages record scope, start/end time, duration, and initial cause in a newest-first list capped at 20 entries. Live counters stay in RAM; cumulative state and outage history are atomically checkpointed to persistent storage hourly and at orderly shutdown.

@@ -43,8 +43,11 @@ grep -Fq 'incident.service_impact' "${view}" || fail 'LuCI incident impact class
 grep -Fq 'function activeIncidentView(data, stale, labels)' "${view}" || fail 'LuCI active incident presentation is missing'
 grep -Fq "_('Internet outage in progress · %s')" "${view}" || fail 'LuCI active service outage warning is missing'
 grep -Fq "_('Uplink disruption in progress · %s')" "${view}" || fail 'LuCI active uplink warning is missing'
+grep -Fq "_('Active internet path needs attention')" "${view}" || fail 'LuCI unverified active-route warning is missing'
+grep -Fq 'data.route_changes' "${view}" || fail 'LuCI route history is missing'
+grep -Fq "_('Route change')" "${view}" || fail 'LuCI route changes are not presented as activity'
 grep -Fq 'grid-template-columns:repeat(auto-fit' "${view}" || fail 'LuCI responsive uplink cards are missing'
-grep -Fq "_('Recent connectivity incidents')" "${view}" || fail 'LuCI incident history is missing'
+grep -Fq "_('Recent connectivity activity')" "${view}" || fail 'LuCI connectivity activity history is missing'
 grep -Fq '"/usr/sbin/travel-router-connectivity status": [ "exec" ]' "${acl}" || fail 'status ACL is missing'
 grep -Fq '"/usr/sbin/travel-router-connectivity reset": [ "exec" ]' "${acl}" || fail 'reset ACL is missing'
 if grep -Fq '"/usr/sbin/travel-router-connectivity *"' "${acl}"; then

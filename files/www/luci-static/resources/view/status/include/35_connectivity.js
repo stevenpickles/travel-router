@@ -175,33 +175,50 @@ function detailMetric(label, value, detail) {
 	]);
 }
 
+function routeLabel(route, labels) {
+	if (labels[route])
+		return labels[route];
+	if (route == 'other')
+		return _('Other route');
+	return _('No default route');
+}
+
 function activeIncidentView(data, stale, labels) {
 	if (stale || !data.last_probe_at)
 		return null;
 
 	var overall = data.scopes.overall || {};
+	var routing = data.routing || {};
+	var routeMismatch = !routing.active_internet_up && Number(routing.online_uplinks) > 0;
 	var affected = [ 'wwan', 'ethwan' ].filter(function(scope) {
 		var stats = data.scopes[scope] || {};
 		return !stats.internet_up && Number(stats.current_outage_seconds) > 0;
 	});
 	var routerWide = !overall.internet_up && Number(overall.current_outage_seconds) > 0;
-	if (!routerWide && (!overall.internet_up || !affected.length))
+	if (!routerWide && !routeMismatch && (!overall.internet_up || !affected.length))
 		return null;
 
-	var reason = routerWide ? overall.failure_reason : (data.scopes[affected[0]] || {}).failure_reason;
+	var activeStats = data.scopes[routing.active_uplink] || {};
+	var reason = routerWide
+		? overall.failure_reason
+		: (routeMismatch ? activeStats.failure_reason : (data.scopes[affected[0]] || {}).failure_reason);
 	var duration = routerWide
 		? Number(overall.current_outage_seconds)
 		: affected.reduce(function(longest, scope) {
 			return Math.max(longest, Number((data.scopes[scope] || {}).current_outage_seconds) || 0);
 		}, 0);
-	var title = routerWide
+	var title = routeMismatch
+		? _('Active internet path needs attention')
+		: (routerWide
 		? _('Internet outage in progress · %s').format(formatDuration(duration))
-		: _('Uplink disruption in progress · %s').format(formatDuration(duration));
-	var impact = routerWide
+		: _('Uplink disruption in progress · %s').format(formatDuration(duration)));
+	var impact = routeMismatch
+		? _('%s is the preferred route but does not pass verification. Another uplink passes independent probes, but client failover is not guaranteed.').format(routeLabel(routing.active_uplink, labels))
+		: (routerWide
 		? _('Clients do not have verified internet access.')
-		: _('%s affected; another uplink is preserving verified internet access.').format(affected.map(function(scope) {
+		: _('%s affected; another uplink passes independent verification.').format(affected.map(function(scope) {
 			return labels[scope] || scope;
-		}).join(', '));
+		}).join(', ')));
 
 	return E('div', {
 		'class': 'alert-message ' + (routerWide ? 'error' : 'warning'),
@@ -345,6 +362,15 @@ return baseclass.extend({
 		else {
 			routeDetail = _('No uplink currently passes verification');
 		}
+		if (Number(routing.changes_since_reset) > 0) {
+			routeDetail = _('%s · %d route changes since reset; last %s').format(
+				routeDetail,
+				Number(routing.changes_since_reset),
+				formatDate(routing.last_changed_at));
+		}
+		else {
+			routeDetail = _('%s · No route changes since reset').format(routeDetail);
+		}
 		var availabilityValue = data.coverage_sufficient
 			? formatPercentage(overall.internet_24h_percent)
 			: _('Collecting data');
@@ -417,7 +443,28 @@ return baseclass.extend({
 			])
 		];
 		var incidents = groupIncidents(data.outages);
-		incidents.forEach(function(incident) {
+		var activity = incidents.map(function(incident) {
+			return { type: 'incident', occurred_at: incident.started_at, incident: incident };
+		}).concat((data.route_changes || []).map(function(change) {
+			return { type: 'route', occurred_at: Number(change.changed_at) || 0, change: change };
+		})).sort(function(a, b) {
+			return b.occurred_at - a.occurred_at;
+		});
+		activity.forEach(function(entry) {
+			if (entry.type == 'route') {
+				incidentRows.push(E('tr', { 'class': 'tr' }, [
+					E('td', { 'class': 'td left' }, [ formatDate(entry.change.changed_at) ]),
+					E('td', { 'class': 'td left' }, [ statusLabel(_('Route change'), 'notice') ]),
+					E('td', { 'class': 'td left' }, [
+						_('%s → %s').format(routeLabel(entry.change.from, labels), routeLabel(entry.change.to, labels)),
+						E('div', { 'class': 'cbi-section-descr' }, [ _('Preferred IPv4 default route changed') ])
+					]),
+					E('td', { 'class': 'td right' }, [ '—' ]),
+					E('td', { 'class': 'td left' }, [ '—' ])
+				]));
+				return;
+			}
+			var incident = entry.incident;
 			var affected = [];
 			var primary = incident.records[0] || {};
 			incident.records.forEach(function(record) {
@@ -482,10 +529,10 @@ return baseclass.extend({
 			E('p', { 'class': 'cbi-section-descr' }, [
 				_('Per-uplink availability is verified-internet time divided by that uplink’s link-up time. Overall availability uses router-on time.')
 			]),
-			E('h4', {}, [ _('Recent connectivity incidents') ]),
-			incidents.length
+			E('h4', {}, [ _('Recent connectivity activity') ]),
+			activity.length
 				? E('div', { 'style': 'overflow-x:auto' }, [ E('table', { 'class': 'table' }, incidentRows) ])
-				: E('p', { 'class': 'cbi-section-descr' }, [ _('No completed incidents have been recorded since the last reset.') ])
+				: E('p', { 'class': 'cbi-section-descr' }, [ _('No completed incidents or route changes have been recorded since the last reset.') ])
 		]);
 	}
 });

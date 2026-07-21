@@ -66,12 +66,19 @@ EOF
 cat >"${mock_bin}/curl" <<'EOF'
 #!/bin/sh
 [ ! -f "${MOCK_STATE_DIR}/web_fail" ] || exit 1
+[ ! -f "${MOCK_STATE_DIR}/captive_portal" ] || { printf '200'; exit 0; }
 printf '204'
 EOF
 
 cat >"${mock_bin}/logger" <<'EOF'
 #!/bin/sh
 exit 0
+EOF
+
+cat >"${mock_bin}/date" <<'EOF'
+#!/bin/sh
+uptime=$(cut -d. -f1 "${MOCK_STATE_DIR}/uptime")
+printf '%s\n' "$((1700000000 + uptime))"
 EOF
 
 cat >"${mock_bin}/sleep" <<'EOF'
@@ -90,23 +97,36 @@ TR_CONNECTIVITY_RUNTIME_DIR="${runtime_dir}" \
 TR_CONNECTIVITY_STATE_FILE="${state_file}" \
 TR_CONNECTIVITY_BOOT_ID_FILE="${tmp_dir}/boot_id" \
 TR_CONNECTIVITY_UPTIME_FILE="${tmp_dir}/uptime" \
-TR_CONNECTIVITY_MAX_LOOPS=3 \
+TR_CONNECTIVITY_MAX_LOOPS=4 \
 	"${utility}" run
 
 status=$(TR_CONNECTIVITY_RUNTIME_DIR="${runtime_dir}" "${utility}" status)
 assert_contains "${status}" '"running":true' 'monitor status'
-assert_contains "${status}" '"observed_seconds":30' 'router-on denominator'
-assert_contains "${status}" '"overall":{"link_up":1,"internet_up":1,"link_up_seconds":10,"disconnects":1,"reconnects":1,"internet_up_seconds":10,"internet_percent":33.33}' 'overall transition metrics'
-assert_contains "${status}" '"wwan":{"link_up":1,"internet_up":1,"link_up_seconds":10,"disconnects":1,"reconnects":1,"internet_up_seconds":10,"internet_percent":33.33}' 'Wi-Fi transition metrics'
-assert_contains "${status}" '"ethwan":{"link_up":0,"internet_up":0,"link_up_seconds":0,"disconnects":0,"reconnects":0,"internet_up_seconds":0,"internet_percent":0.00}' 'inactive Ethernet metrics'
+assert_contains "${status}" '"observed_seconds":40' 'router-on denominator'
+assert_contains "${status}" '"overall":{"link_up":1,"internet_up":1,"failure_reason":"none","link_up_seconds":20,"current_link_seconds":10,"disconnects":1,"reconnects":1,"last_disconnect_at":1700000020,"last_reconnect_at":1700000030' 'overall transition and current-session metrics'
+assert_contains "${status}" '"internet_up_seconds":20,"internet_percent":50.00,"percentage_basis":"router_time"' 'overall router-time availability'
+assert_contains "${status}" '"wwan":{"link_up":1,"internet_up":1,"failure_reason":"none","link_up_seconds":20,"current_link_seconds":10' 'Wi-Fi current-session metrics'
+assert_contains "${status}" '"internet_up_seconds":20,"internet_percent":100.00,"percentage_basis":"link_time"' 'Wi-Fi link-time availability'
+assert_contains "${status}" '"ethwan":{"link_up":0,"internet_up":0,"failure_reason":"link_down","link_up_seconds":0,"current_link_seconds":0' 'inactive Ethernet state'
+assert_contains "${status}" '"internet_percent":null,"percentage_basis":"link_time"' 'never-linked Ethernet percentage'
+assert_contains "${status}" '"outages":[{"scope":"overall","started_at":1700000020,"ended_at":1700000030,"duration_seconds":10,"reason":"link_down"},{"scope":"wwan","started_at":1700000020,"ended_at":1700000030,"duration_seconds":10,"reason":"link_down"}]' 'recent outage history'
 
 TR_CONNECTIVITY_RUNTIME_DIR="${runtime_dir}" "${utility}" event invalid ifup
 [[ -z $(find "${runtime_dir}/events" -type f -print -quit) ]] || fail 'invalid interface event was queued'
 TR_CONNECTIVITY_RUNTIME_DIR="${runtime_dir}" "${utility}" event wwan ifdown
 [[ -n $(find "${runtime_dir}/events" -type f -print -quit) ]] || fail 'valid interface event was not queued'
+find "${runtime_dir}/events" -type f -delete
 
-grep -Fq 'observed_seconds=30' "${state_file}" || fail 'shutdown checkpoint is missing accumulated time'
+grep -Fq 'observed_seconds=40' "${state_file}" || fail 'shutdown checkpoint is missing accumulated time'
 grep -Fq 'wwan_disconnects=1' "${state_file}" || fail 'shutdown checkpoint is missing disconnect count'
+grep -Fq $'overall\t1700000020\t1700000030\t10\tlink_down' "${state_file%/*}/connectivity.history" || fail 'shutdown checkpoint is missing outage history'
+
+PATH="${mock_bin}:${PATH}" MOCK_STATE_DIR="${tmp_dir}" TR_CONNECTIVITY_RUNTIME_DIR="${runtime_dir}" \
+TR_CONNECTIVITY_STATE_FILE="${state_file}" TR_CONNECTIVITY_BOOT_ID_FILE="${tmp_dir}/boot_id" \
+TR_CONNECTIVITY_UPTIME_FILE="${tmp_dir}/uptime" TR_CONNECTIVITY_MAX_LOOPS=1 "${utility}" run
+restart_status=$(TR_CONNECTIVITY_RUNTIME_DIR="${runtime_dir}" "${utility}" status)
+assert_contains "${restart_status}" '"current_link_seconds":10' 'current connection duration after service restart'
+assert_contains "${restart_status}" '"observed_seconds":40' 'service restart must not double-count router time'
 
 dns_runtime=${tmp_dir}/dns-failure-run
 dns_state=${tmp_dir}/dns-failure-state/connectivity.state
@@ -124,6 +144,7 @@ TR_CONNECTIVITY_MAX_LOOPS=1 \
 	"${utility}" run
 dns_status=$(TR_CONNECTIVITY_RUNTIME_DIR="${dns_runtime}" "${utility}" status)
 assert_contains "${dns_status}" '"wwan":{"link_up":1,"internet_up":0' 'DNS failure must fail internet verification'
+assert_contains "${dns_status}" '"failure_reason":"dns_failed"' 'DNS failure reason'
 rm -f "${tmp_dir}/dns_fail"
 
 web_runtime=${tmp_dir}/web-failure-run
@@ -142,7 +163,34 @@ TR_CONNECTIVITY_MAX_LOOPS=1 \
 	"${utility}" run
 web_status=$(TR_CONNECTIVITY_RUNTIME_DIR="${web_runtime}" "${utility}" status)
 assert_contains "${web_status}" '"wwan":{"link_up":1,"internet_up":0' 'web failure must fail internet verification'
+assert_contains "${web_status}" '"failure_reason":"web_failed"' 'web failure reason'
 rm -f "${tmp_dir}/web_fail"
+
+captive_runtime=${tmp_dir}/captive-run
+captive_state=${tmp_dir}/captive-state/connectivity.state
+mkdir -p "${captive_runtime}"
+printf '10.00 0.00\n' >"${tmp_dir}/uptime"
+printf '0\n' >"${tmp_dir}/phase"
+touch "${tmp_dir}/captive_portal"
+PATH="${mock_bin}:${PATH}" MOCK_STATE_DIR="${tmp_dir}" TR_CONNECTIVITY_RUNTIME_DIR="${captive_runtime}" \
+TR_CONNECTIVITY_STATE_FILE="${captive_state}" TR_CONNECTIVITY_BOOT_ID_FILE="${tmp_dir}/boot_id" \
+TR_CONNECTIVITY_UPTIME_FILE="${tmp_dir}/uptime" TR_CONNECTIVITY_MAX_LOOPS=1 "${utility}" run
+captive_status=$(TR_CONNECTIVITY_RUNTIME_DIR="${captive_runtime}" "${utility}" status)
+assert_contains "${captive_status}" '"failure_reason":"captive_portal"' 'captive portal failure reason'
+rm -f "${tmp_dir}/captive_portal"
+
+bounded_runtime=${tmp_dir}/bounded-history-run
+bounded_state=${tmp_dir}/bounded-history-state/connectivity.state
+mkdir -p "${bounded_runtime}" "${bounded_state%/*}"
+for index in $(seq 1 25); do
+	printf 'wwan\t%s\t%s\t1\tweb_failed\n' "$((1700000000 + index))" "$((1700000001 + index))"
+done >"${bounded_state%/*}/connectivity.history"
+printf '10.00 0.00\n' >"${tmp_dir}/uptime"
+printf '0\n' >"${tmp_dir}/phase"
+PATH="${mock_bin}:${PATH}" MOCK_STATE_DIR="${tmp_dir}" TR_CONNECTIVITY_RUNTIME_DIR="${bounded_runtime}" \
+TR_CONNECTIVITY_STATE_FILE="${bounded_state}" TR_CONNECTIVITY_BOOT_ID_FILE="${tmp_dir}/boot_id" \
+TR_CONNECTIVITY_UPTIME_FILE="${tmp_dir}/uptime" TR_CONNECTIVITY_MAX_LOOPS=1 "${utility}" run
+assert_eq 20 "$(wc -l <"${bounded_state%/*}/connectivity.history")" 'persistent outage history limit'
 
 reset_runtime=${tmp_dir}/reset-run
 reset_state=${tmp_dir}/reset-state/connectivity.state
@@ -153,6 +201,7 @@ printf '%s\n' \
 	'wwan_ever=1' 'wwan_up_seconds=80' 'wwan_disconnects=3' 'wwan_reconnects=2' 'wwan_internet_seconds=70' \
 	'ethwan_ever=0' 'ethwan_up_seconds=0' 'ethwan_disconnects=0' 'ethwan_reconnects=0' 'ethwan_internet_seconds=0' >"${reset_state}"
 touch "${reset_runtime}/reset.request"
+printf 'overall\t1700000001\t1700000002\t1\tweb_failed\n' >"${reset_state%/*}/connectivity.history"
 printf '10.00 0.00\n' >"${tmp_dir}/uptime"
 printf '0\n' >"${tmp_dir}/phase"
 PATH="${mock_bin}:${PATH}" MOCK_STATE_DIR="${tmp_dir}" TR_CONNECTIVITY_RUNTIME_DIR="${reset_runtime}" \
@@ -161,5 +210,7 @@ TR_CONNECTIVITY_UPTIME_FILE="${tmp_dir}/uptime" TR_CONNECTIVITY_MAX_LOOPS=1 "${u
 reset_status=$(TR_CONNECTIVITY_RUNTIME_DIR="${reset_runtime}" "${utility}" status)
 assert_contains "${reset_status}" '"observed_seconds":0' 'reset denominator'
 assert_contains "${reset_status}" '"disconnects":0,"reconnects":0' 'reset event counts'
+assert_contains "${reset_status}" '"outages":[]' 'reset outage history response'
+[[ ! -s "${reset_state%/*}/connectivity.history" ]] || fail 'reset did not clear persistent outage history'
 
 printf '%s\n' 'PASS: connectivity monitoring, probing, event counts, and persistence'

@@ -7,12 +7,15 @@ RUNTIME_DIR=${TR_CONNECTIVITY_RUNTIME_DIR:-/var/run/travel-router-connectivity}
 PERSISTENT_FILE=${TR_CONNECTIVITY_STATE_FILE:-/etc/travel-router/connectivity.state}
 STATUS_FILE=${RUNTIME_DIR}/status.json
 LIVE_FILE=${RUNTIME_DIR}/live.state
+LIVE_HISTORY_FILE=${RUNTIME_DIR}/history.tsv
 PID_FILE=${RUNTIME_DIR}/monitor.pid
 RESET_FILE=${RUNTIME_DIR}/reset.request
 EVENT_DIR=${RUNTIME_DIR}/events
 BOOT_ID_FILE=${TR_CONNECTIVITY_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}
 UPTIME_FILE=${TR_CONNECTIVITY_UPTIME_FILE:-/proc/uptime}
 MAX_LOOPS=${TR_CONNECTIVITY_MAX_LOOPS:-0}
+HISTORY_FILE=${TR_CONNECTIVITY_HISTORY_FILE:-${PERSISTENT_FILE%/*}/connectivity.history}
+HISTORY_LIMIT=20
 
 usage() {
 	cat <<'EOF'
@@ -73,11 +76,20 @@ initialize_state() {
 	for scope in overall wwan ethwan; do
 		set_value "${scope}_link" 0
 		set_value "${scope}_ever" 0
+		set_value "${scope}_link_since" 0
 		set_value "${scope}_up_seconds" 0
 		set_value "${scope}_disconnects" 0
 		set_value "${scope}_reconnects" 0
 		set_value "${scope}_internet" 0
+		set_value "${scope}_internet_ever" 0
+		set_value "${scope}_outage_since" 0
+		set_value "${scope}_outage_started_at" 0
+		set_value "${scope}_outage_reason" none
 		set_value "${scope}_internet_seconds" 0
+		set_value "${scope}_last_disconnect_at" 0
+		set_value "${scope}_last_reconnect_at" 0
+		set_value "${scope}_last_outage_seconds" 0
+		set_value "${scope}_failure_reason" not_checked
 	done
 }
 
@@ -91,10 +103,14 @@ load_state() {
 			boot_id=${value}
 			;;
 		period_started_at|observed_seconds|last_probe_at|last_mono|checkpoint_mono|\
-		overall_link|overall_ever|overall_up_seconds|overall_disconnects|overall_reconnects|overall_internet|overall_internet_seconds|\
-		wwan_link|wwan_ever|wwan_up_seconds|wwan_disconnects|wwan_reconnects|wwan_internet|wwan_internet_seconds|\
-		ethwan_link|ethwan_ever|ethwan_up_seconds|ethwan_disconnects|ethwan_reconnects|ethwan_internet|ethwan_internet_seconds)
+		overall_link|overall_ever|overall_link_since|overall_up_seconds|overall_disconnects|overall_reconnects|overall_internet|overall_internet_ever|overall_outage_since|overall_outage_started_at|overall_internet_seconds|overall_last_disconnect_at|overall_last_reconnect_at|overall_last_outage_seconds|\
+		wwan_link|wwan_ever|wwan_link_since|wwan_up_seconds|wwan_disconnects|wwan_reconnects|wwan_internet|wwan_internet_ever|wwan_outage_since|wwan_outage_started_at|wwan_internet_seconds|wwan_last_disconnect_at|wwan_last_reconnect_at|wwan_last_outage_seconds|\
+		ethwan_link|ethwan_ever|ethwan_link_since|ethwan_up_seconds|ethwan_disconnects|ethwan_reconnects|ethwan_internet|ethwan_internet_ever|ethwan_outage_since|ethwan_outage_started_at|ethwan_internet_seconds|ethwan_last_disconnect_at|ethwan_last_reconnect_at|ethwan_last_outage_seconds)
 			is_uint "${value}" || continue
+			set_value "${key}" "${value}"
+			;;
+		overall_failure_reason|overall_outage_reason|wwan_failure_reason|wwan_outage_reason|ethwan_failure_reason|ethwan_outage_reason)
+			case "${value}" in ''|*[!a-z0-9_]*) continue ;; esac
 			set_value "${key}" "${value}"
 			;;
 		esac
@@ -112,7 +128,7 @@ write_state() {
 		printf 'observed_seconds=%s\n' "${observed_seconds}"
 		printf 'last_probe_at=%s\n' "${last_probe_at}"
 		for scope in overall wwan ethwan; do
-			for field in ever up_seconds disconnects reconnects internet_seconds; do
+			for field in ever up_seconds disconnects reconnects internet_ever internet_seconds last_disconnect_at last_reconnect_at last_outage_seconds; do
 				key=${scope}_${field}
 				printf '%s=%s\n' "${key}" "$(get_value "${key}")"
 			done
@@ -122,13 +138,28 @@ write_state() {
 			printf 'last_mono=%s\n' "${last_mono}"
 			printf 'checkpoint_mono=%s\n' "${checkpoint_mono}"
 			for scope in overall wwan ethwan; do
-				printf '%s_link=%s\n' "${scope}" "$(get_value "${scope}_link")"
-				printf '%s_internet=%s\n' "${scope}" "$(get_value "${scope}_internet")"
+				for field in link link_since internet outage_since outage_started_at outage_reason failure_reason; do
+					key=${scope}_${field}
+					printf '%s=%s\n' "${key}" "$(get_value "${key}")"
+				done
 			done
 		fi
 	} >"${temporary}" || return 1
 	chmod 0600 "${temporary}"
 	mv "${temporary}" "${destination}"
+}
+
+write_checkpoint() {
+	write_state "${PERSISTENT_FILE}" 0 || return 1
+	temporary=${HISTORY_FILE}.tmp.$$
+	mkdir -p "${HISTORY_FILE%/*}" || return 1
+	if [ -s "${LIVE_HISTORY_FILE}" ]; then
+		head -n "${HISTORY_LIMIT}" "${LIVE_HISTORY_FILE}" >"${temporary}" || return 1
+	else
+		: >"${temporary}" || return 1
+	fi
+	chmod 0600 "${temporary}"
+	mv "${temporary}" "${HISTORY_FILE}"
 }
 
 percentage() {
@@ -140,6 +171,23 @@ percentage() {
 		hundredths=$((numerator * 10000 / denominator))
 		printf '%s.%02d' "$((hundredths / 100))" "$((hundredths % 100))"
 	fi
+}
+
+append_history() {
+	scope=$1
+	started_at=$2
+	ended_at=$3
+	duration=$4
+	reason=$5
+	temporary=${LIVE_HISTORY_FILE}.tmp.$$
+	trimmed=${LIVE_HISTORY_FILE}.trimmed.$$
+	{
+		printf '%s\t%s\t%s\t%s\t%s\n' "${scope}" "${started_at}" "${ended_at}" "${duration}" "${reason}"
+		[ ! -s "${LIVE_HISTORY_FILE}" ] || cat "${LIVE_HISTORY_FILE}"
+	} >"${temporary}" || return 1
+	head -n "${HISTORY_LIMIT}" "${temporary}" >"${trimmed}" || return 1
+	mv "${trimmed}" "${LIVE_HISTORY_FILE}"
+	rm -f "${temporary}"
 }
 
 write_status() {
@@ -155,12 +203,40 @@ write_status() {
 			internet_seconds=$(get_value "${scope}_internet_seconds")
 			disconnects=$(get_value "${scope}_disconnects")
 			reconnects=$(get_value "${scope}_reconnects")
-			percent=$(percentage "${internet_seconds}" "${observed_seconds}")
-			printf '%s"%s":{"link_up":%s,"internet_up":%s,"link_up_seconds":%s,"disconnects":%s,"reconnects":%s,"internet_up_seconds":%s,"internet_percent":%s}' \
-				"${separator}" "${scope}" "${link}" "${internet}" "${up_seconds}" "${disconnects}" "${reconnects}" "${internet_seconds}" "${percent}"
+			link_since=$(get_value "${scope}_link_since")
+			outage_since=$(get_value "${scope}_outage_since")
+			last_disconnect_at=$(get_value "${scope}_last_disconnect_at")
+			last_reconnect_at=$(get_value "${scope}_last_reconnect_at")
+			last_outage_seconds=$(get_value "${scope}_last_outage_seconds")
+			failure_reason=$(get_value "${scope}_failure_reason")
+			current_link_seconds=0
+			current_outage_seconds=0
+			[ "${link}" -eq 0 ] || current_link_seconds=$((last_mono - link_since))
+			[ "${outage_since}" -eq 0 ] || current_outage_seconds=$((last_mono - outage_since))
+			if [ "${scope}" = overall ]; then
+				denominator=${observed_seconds}
+				basis=router_time
+			else
+				denominator=${up_seconds}
+				basis=link_time
+			fi
+			if [ "${denominator}" -eq 0 ]; then percent=null; else percent=$(percentage "${internet_seconds}" "${denominator}"); fi
+			printf '%s"%s":{"link_up":%s,"internet_up":%s,"failure_reason":"%s","link_up_seconds":%s,"current_link_seconds":%s,"disconnects":%s,"reconnects":%s,"last_disconnect_at":%s,"last_reconnect_at":%s,"internet_up_seconds":%s,"internet_percent":%s,"percentage_basis":"%s","current_outage_seconds":%s,"last_outage_seconds":%s}' \
+				"${separator}" "${scope}" "${link}" "${internet}" "${failure_reason}" "${up_seconds}" "${current_link_seconds}" "${disconnects}" "${reconnects}" "${last_disconnect_at}" "${last_reconnect_at}" "${internet_seconds}" "${percent}" "${basis}" "${current_outage_seconds}" "${last_outage_seconds}"
 			separator=','
 		done
-		printf '}}\n'
+		printf '},"outages":['
+		separator=''
+		if [ -s "${LIVE_HISTORY_FILE}" ]; then
+			while IFS="$(printf '\t')" read -r history_scope started_at ended_at duration reason; do
+				case "${history_scope}:${reason}" in *[!a-z0-9_:]*) continue ;; esac
+				is_uint "${started_at}" && is_uint "${ended_at}" && is_uint "${duration}" || continue
+				printf '%s{"scope":"%s","started_at":%s,"ended_at":%s,"duration_seconds":%s,"reason":"%s"}' \
+					"${separator}" "${history_scope}" "${started_at}" "${ended_at}" "${duration}" "${reason}"
+				separator=','
+			done <"${LIVE_HISTORY_FILE}"
+		fi
+		printf ']}\n'
 	} >"${temporary}" || return 1
 	chmod 0644 "${temporary}"
 	mv "${temporary}" "${STATUS_FILE}"
@@ -233,6 +309,41 @@ interface_is_up() {
 	[ "$(ifstatus "${interface}" 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null)" = true ]
 }
 
+set_internet() {
+	scope=$1
+	new_state=$2
+	reason=$3
+	old_state=$(get_value "${scope}_internet")
+	set_value "${scope}_failure_reason" "${reason}"
+	[ "${old_state}" -ne "${new_state}" ] || return 0
+	set_value "${scope}_internet" "${new_state}"
+	if [ "${new_state}" -eq 0 ]; then
+		internet_ever=$(get_value "${scope}_internet_ever")
+		if [ "${internet_ever}" -eq 1 ]; then
+			set_value "${scope}_outage_since" "${last_mono}"
+			set_value "${scope}_outage_started_at" "$(epoch_now)"
+			set_value "${scope}_outage_reason" "${reason}"
+		fi
+	else
+		set_value "${scope}_internet_ever" 1
+		outage_since=$(get_value "${scope}_outage_since")
+		if [ "${outage_since}" -gt 0 ]; then
+			duration=$((last_mono - outage_since))
+			[ "${duration}" -ge 0 ] || duration=0
+			started_at=$(get_value "${scope}_outage_started_at")
+			ended_at=$(epoch_now)
+			if [ "${started_at}" -eq 0 ] && [ "${ended_at}" -gt "${duration}" ]; then started_at=$((ended_at - duration)); fi
+			outage_reason=$(get_value "${scope}_outage_reason")
+			set_value "${scope}_last_outage_seconds" "${duration}"
+			append_history "${scope}" "${started_at}" "${ended_at}" "${duration}" "${outage_reason}" || log 'unable to append connectivity outage history'
+		fi
+		set_value "${scope}_outage_since" 0
+		set_value "${scope}_outage_started_at" 0
+		set_value "${scope}_outage_reason" none
+		set_value "${scope}_failure_reason" none
+	fi
+}
+
 set_link() {
 	scope=$1
 	new_state=$2
@@ -241,11 +352,15 @@ set_link() {
 	set_value "${scope}_link" "${new_state}"
 	if [ "${new_state}" -eq 0 ]; then
 		add_value "${scope}_disconnects" 1
-		set_value "${scope}_internet" 0
+		set_value "${scope}_link_since" 0
+		set_value "${scope}_last_disconnect_at" "$(epoch_now)"
+		set_internet "${scope}" 0 link_down
 	else
+		set_value "${scope}_link_since" "${last_mono}"
 		ever=$(get_value "${scope}_ever")
 		if [ "${ever}" -eq 1 ]; then
 			add_value "${scope}_reconnects" 1
+			set_value "${scope}_last_reconnect_at" "$(epoch_now)"
 		else
 			set_value "${scope}_ever" 1
 		fi
@@ -288,12 +403,14 @@ probe_interface() {
 	status_file=${RUNTIME_DIR}/${interface}.ifstatus.$$
 	if ! ifstatus "${interface}" >"${status_file}" 2>/dev/null; then
 		rm -f "${status_file}"
-		return 1
+		printf '0 interface_unavailable\n'
+		return 0
 	fi
 	l3_device=$(jsonfilter -i "${status_file}" -e '@.l3_device' 2>/dev/null)
 	dns_servers=$(jsonfilter -i "${status_file}" -e '@["dns-server"][*]' 2>/dev/null)
 	rm -f "${status_file}"
-	[ -n "${l3_device}" ] && [ -n "${dns_servers}" ] || return 1
+	if [ -z "${l3_device}" ]; then printf '0 no_device\n'; return 0; fi
+	if [ -z "${dns_servers}" ]; then printf '0 no_dns_servers\n'; return 0; fi
 
 	dns_ok=0
 	for dns_server in ${dns_servers}; do
@@ -302,11 +419,15 @@ probe_interface() {
 			break
 		fi
 	done
-	[ "${dns_ok}" -eq 1 ] || return 1
+	if [ "${dns_ok}" -ne 1 ]; then printf '0 dns_failed\n'; return 0; fi
 
 	http_status=$(curl --interface "${l3_device}" --connect-timeout "${timeout}" --max-time "${timeout}" \
-		--silent --output /dev/null --write-out '%{http_code}' "${probe_url}" 2>/dev/null) || return 1
-	[ "${http_status}" = "${expected_status}" ]
+		--silent --output /dev/null --write-out '%{http_code}' "${probe_url}" 2>/dev/null)
+	curl_status=$?
+	if [ "${curl_status}" -eq 28 ]; then printf '0 web_timeout\n'; return 0; fi
+	if [ "${curl_status}" -ne 0 ]; then printf '0 web_failed\n'; return 0; fi
+	if [ "${http_status}" = "${expected_status}" ]; then printf '1 none\n'; return 0; fi
+	case "${http_status}" in 2??|3??) printf '0 captive_portal\n' ;; *) printf '0 unexpected_http_status\n' ;; esac
 }
 
 run_probes() {
@@ -315,18 +436,19 @@ run_probes() {
 		link=$(get_value "${scope}_link")
 		monitored=$(get_value "monitor_${scope}")
 		if [ "${monitored}" -eq 1 ] && [ "${link}" -eq 1 ]; then
-			( if probe_interface "${scope}"; then printf '1\n'; else printf '0\n'; fi ) >"${result_file}" &
+			probe_interface "${scope}" >"${result_file}" &
 		else
-			printf '0\n' >"${result_file}"
+			printf '0 link_down\n' >"${result_file}"
 		fi
 	done
 	wait
 	for scope in wwan ethwan; do
 		result_file=${RUNTIME_DIR}/${scope}.probe.$$
-		result=$(sed -n '1p' "${result_file}" 2>/dev/null)
+		IFS=' ' read -r result reason <"${result_file}" || true
 		rm -f "${result_file}"
 		[ "${result}" = 1 ] || result=0
-		set_value "${scope}_internet" "${result}"
+		case "${reason}" in ''|*[!a-z0-9_]*) reason=unknown ;; esac
+		set_internet "${scope}" "${result}" "${reason}"
 	done
 	wwan_state=$(get_value wwan_internet)
 	ethwan_state=$(get_value ethwan_internet)
@@ -334,7 +456,18 @@ run_probes() {
 	if [ "${wwan_state}" -eq 1 ] || [ "${ethwan_state}" -eq 1 ]; then
 		overall_state=1
 	fi
-	set_value overall_internet "${overall_state}"
+	if [ "${overall_state}" -eq 1 ]; then
+		overall_reason=none
+	elif [ "$(get_value overall_link)" -eq 0 ]; then
+		overall_reason=link_down
+	elif [ "$(get_value wwan_link)" -eq 1 ] && [ "$(get_value ethwan_link)" -eq 1 ]; then
+		overall_reason=all_upstreams_failed
+	elif [ "$(get_value wwan_link)" -eq 1 ]; then
+		overall_reason=$(get_value wwan_failure_reason)
+	else
+		overall_reason=$(get_value ethwan_failure_reason)
+	fi
+	set_internet overall "${overall_state}" "${overall_reason}"
 	last_probe_at=$(epoch_now)
 }
 
@@ -358,15 +491,24 @@ reset_state() {
 	last_probe_at=0
 	for scope in overall wwan ethwan; do
 		link=$(get_value "${scope}_link")
+		internet=$(get_value "${scope}_internet")
 		set_value "${scope}_ever" "${link}"
 		set_value "${scope}_up_seconds" 0
 		set_value "${scope}_disconnects" 0
 		set_value "${scope}_reconnects" 0
+		set_value "${scope}_internet_ever" "${internet}"
+		set_value "${scope}_outage_since" 0
+		set_value "${scope}_outage_started_at" 0
+		set_value "${scope}_outage_reason" none
 		set_value "${scope}_internet_seconds" 0
+		set_value "${scope}_last_disconnect_at" 0
+		set_value "${scope}_last_reconnect_at" 0
+		set_value "${scope}_last_outage_seconds" 0
 	done
+	: >"${LIVE_HISTORY_FILE}"
 	checkpoint_mono=${last_mono}
 	rm -f "${RESET_FILE}"
-	write_state "${PERSISTENT_FILE}" 0 || log 'unable to persist reset statistics'
+	write_checkpoint || log 'unable to persist reset statistics'
 	log 'connectivity statistics reset'
 }
 
@@ -374,7 +516,7 @@ shutdown_monitor() {
 	now=$(monotonic_now)
 	accumulate_to "${now}"
 	write_state "${LIVE_FILE}" 1 || true
-	write_state "${PERSISTENT_FILE}" 0 || log 'unable to save connectivity statistics during shutdown'
+	write_checkpoint || log 'unable to save connectivity statistics during shutdown'
 	write_status || true
 	rm -f "${PID_FILE}"
 	exit 0
@@ -382,7 +524,7 @@ shutdown_monitor() {
 
 run_monitor() {
 	umask 077
-	mkdir -p "${RUNTIME_DIR}" "${EVENT_DIR}" "${PERSISTENT_FILE%/*}" || exit 1
+	mkdir -p "${RUNTIME_DIR}" "${EVENT_DIR}" "${PERSISTENT_FILE%/*}" "${HISTORY_FILE%/*}" || exit 1
 	printf '%s\n' "$$" >"${PID_FILE}"
 	trap 'touch "${RESET_FILE}"' USR1
 	trap 'shutdown_monitor' TERM INT
@@ -392,11 +534,16 @@ run_monitor() {
 	current_boot_id=$(sed -n '1p' "${BOOT_ID_FILE}" 2>/dev/null)
 	case "${current_boot_id}" in *[!A-Fa-f0-9-]*|'') current_boot_id=unknown ;; esac
 	load_state "${PERSISTENT_FILE}" || true
+	same_boot=0
 	if [ -s "${LIVE_FILE}" ]; then
 		live_boot_id=$(sed -n 's/^boot_id=//p' "${LIVE_FILE}" | sed -n '1p')
 		if [ "${live_boot_id}" = "${current_boot_id}" ]; then
 			load_state "${LIVE_FILE}" || true
+			same_boot=1
 		fi
+	fi
+	if [ "${same_boot}" -eq 0 ]; then
+		if [ -s "${HISTORY_FILE}" ]; then head -n "${HISTORY_LIMIT}" "${HISTORY_FILE}" >"${LIVE_HISTORY_FILE}"; else : >"${LIVE_HISTORY_FILE}"; fi
 	fi
 	boot_id=${current_boot_id}
 	now=$(monotonic_now)
@@ -435,7 +582,7 @@ run_monitor() {
 		write_state "${LIVE_FILE}" 1 || log 'unable to save live connectivity state'
 		write_status || log 'unable to publish connectivity status'
 		if [ $((now - checkpoint_mono)) -ge "${checkpoint_interval}" ]; then
-			write_state "${PERSISTENT_FILE}" 0 || log 'unable to checkpoint connectivity statistics'
+			write_checkpoint || log 'unable to checkpoint connectivity statistics'
 			checkpoint_mono=${now}
 		fi
 		loop_count=$((loop_count + 1))

@@ -9,3 +9,7 @@ IPv4 uses firewall4 masquerading. IPv6 is intentionally retained: `wwan6` and `e
 The built-in Broadcom radio receives no enabled interface. Before role assignment an unbound disabled template may be associated with it internally, but it cannot transmit; assigning a verified USB MAC rebinds the role.
 
 Travelmate is installed and disabled. It is configured to use `wwan` only after the operator has created a station configuration.
+
+## Connectivity measurement
+
+A procd-supervised monitor combines netifd state for `wwan` and `ethwan` with active DNS and HTTP probes. Link transitions drive uptime and disconnect/reconnect counters; probe results drive internet-availability time. Overall link and internet state remain available while either upstream qualifies, so switching between working upstreams does not create a router-wide outage. Live state stays in RAM and cumulative values are atomically checkpointed to persistent storage hourly and at orderly shutdown.

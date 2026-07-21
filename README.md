@@ -14,6 +14,7 @@ A reproducible, security-conscious OpenWrt Image Builder project for a Raspberry
 | USB AP/station role assignment | Yes | Yes | No | MAC/path verification required |
 | Ethernet LAN/WAN selector and rollback | Yes | Partial | No | Target test required |
 | Travelmate packages and base integration | Yes | Yes | No | Disabled until configured |
+| Upstream uptime and internet availability dashboard | Yes | Yes | No | Target test required |
 | Automatic multi-WAN/failover | No | No | No | Roadmap |
 | VPN, AdGuard Home, SQM, PBR | No | No | No | Out of milestone 1 |
 
@@ -92,6 +93,19 @@ travel-router-ethernet-mode rollback
 ```
 
 Changes default to a 120-second rollback window. Moving the active management port to WAN can disconnect the session; use AP or serial access to confirm, or let it roll back.
+
+## Connectivity statistics
+
+LuCI's **Status → Overview** page reports overall, Wi-Fi, and Ethernet upstream status, cumulative connection uptime, disconnect and reconnect counts, and verified internet availability since the last reset. Powered-off time is excluded.
+
+The monitor requires both a DNS lookup and an HTTP response with the configured status code. Its defaults probe once per minute and use the captive-portal canary at `http://connectivitycheck.gstatic.com/generate_204`; redirects and unexpected responses are considered offline.
+
+```sh
+travel-router-connectivity status
+travel-router-connectivity reset
+```
+
+Probe URL, DNS name, interval, timeout, expected response, checkpoint interval, and monitored interfaces are configurable in `/etc/config/travel_router`. Statistics are checkpointed hourly and on an orderly shutdown. An abrupt power loss can discard up to one hour of recent history.
 
 ## Security and recovery
 

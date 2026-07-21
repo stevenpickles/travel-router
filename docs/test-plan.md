@@ -28,6 +28,7 @@ Pass criteria: LAN is `192.168.10.1/24`; DHCP is `.100–.249`; `eth0` belongs t
 8. Switch Ethernet LAN→WAN with rollback, then confirm from AP/serial; verify DHCP and Internet. Switch back, confirm, reboot, and verify persistence.
 9. Reboot repeatedly and unplug/replug each adapter individually; verify AP/station roles stay with the labeled MACs.
 10. Enable Travelmate, discover/save a test network, force loss/recovery, and verify reconnection. Test a consenting captive portal and confirm manual login works.
+11. On Status → Overview, verify connectivity uptime and event counts through Wi-Fi loss/recovery, Ethernet loss/recovery, and failover. Block DNS and the configured web canary independently, confirm both produce an offline sample, reboot to confirm persistence, and reset the period from LuCI.
 
 Useful runtime commands:
 
@@ -37,6 +38,7 @@ ifstatus wwan
 ifstatus ethwan
 ubus call network.interface dump
 nft list ruleset
+travel-router-connectivity status
 logread -e firewall -e hostapd -e wpa_supplicant -e travelmate
 tcpdump -ni any 'port 53 or port 67 or port 68'
 ```

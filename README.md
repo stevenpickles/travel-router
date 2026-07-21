@@ -96,11 +96,13 @@ Changes default to a 120-second rollback window. Moving the active management po
 
 ## Connectivity statistics
 
-LuCI's **Status → Overview** page leads with cards for current internet state, rolling 24-hour availability, router-wide outages, and uninterrupted verified-internet time. A secondary table reports Wi-Fi and Ethernet connection time, availability, and events, while the 20 most recent completed outages identify whether clients lost internet or another uplink may have preserved service. Powered-off time is excluded from availability denominators.
+LuCI's **Status → Overview** page leads with cards for current internet state, the active default-route uplink, rolling 24-hour availability, router-wide outages, and uninterrupted verified-internet time. Responsive Wi-Fi and Ethernet cards provide detailed metrics. Overlapping records from the 20 most recent completed outages are grouped into incidents that separate router-wide impact from the wider uplink disruption.
 
 The monitor requires both a DNS lookup and an HTTP response with the configured status code. Its defaults probe once per minute and use the captive-portal canary at `http://connectivitycheck.gstatic.com/generate_204`; redirects and unexpected responses are considered offline.
 
-Overall availability is verified-internet time divided by router-on time. Each individual upstream's availability is divided by the time that upstream had a link, so a deliberately unused interface does not lower its percentage; an interface that has never linked displays **N/A**. The 24-hour values use bounded 15-minute buckets and become representative as observations accumulate. Failure labels distinguish a disconnected link, missing interface/device/DNS configuration, DNS failure, web timeout/failure, captive portal, and unexpected HTTP response. A result older than twice the configured interval plus one probe timeout is shown as stale instead of online.
+Overall availability is verified-internet time divided by observed router-on time. Each individual upstream's availability is divided by the time that upstream had a link, so a deliberately unused interface does not lower its percentage; an interface that has never linked displays **N/A**. The 24-hour timeline uses bounded 15-minute buckets: green is verified online, amber is an uplink disruption while internet remained available, red is a router-wide outage, and gray is unobserved time. The headline percentage remains **Collecting data** until one hour has been observed and always displays its coverage. Failure labels distinguish a disconnected link, missing interface/device/DNS configuration, DNS failure, web timeout/failure, captive portal, and unexpected HTTP response. A result older than twice the configured interval plus one probe timeout is shown as stale instead of online.
+
+The active-path card maps the kernel's preferred IPv4 default route to `wwan` or `ethwan`. **Verified backup** means both uplinks independently passed the probes; it does not assert that policy-managed failover is configured. Automatic multi-WAN remains outside this milestone.
 
 ```sh
 travel-router-connectivity status

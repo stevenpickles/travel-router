@@ -103,39 +103,62 @@ function timelineView(data) {
 		unobserved: '#9a9ea3'
 	};
 	var cells = [];
+	var detailRows = [
+		E('tr', { 'class': 'tr table-titles' }, [
+			E('th', { 'class': 'th left' }, [ _('Interval') ]),
+			E('th', { 'class': 'th right' }, [ _('Observed') ]),
+			E('th', { 'class': 'th right' }, [ _('Verified') ]),
+			E('th', { 'class': 'th right' }, [ _('Outage') ]),
+			E('th', { 'class': 'th left' }, [ _('Interpretation') ])
+		])
+	];
 	for (var index = 95; index >= 0; index--) {
 		var started = end - index * bucketSeconds;
 		var bucket = available[started];
-		var observed = bucket ? Math.min(bucketSeconds, Number(bucket.observed_seconds) || 0) : 0;
+		var observed = bucket ? Math.min(bucketSeconds, Math.max(0, Number(bucket.observed_seconds) || 0)) : 0;
+		var online = bucket ? Math.min(observed, Math.max(0, Number(bucket.internet_seconds) || 0)) : 0;
+		var offline = observed - online;
 		var state = 'unobserved';
+		var degraded = false;
 		if (observed > 0) {
-			if (Number(bucket.internet_seconds) < observed) {
-				state = 'offline';
-			}
-			else {
-				var degraded = [ 'wwan', 'ethwan' ].some(function(scope) {
-					var values = bucket[scope] || {};
-					return Number(values.outages) > 0 ||
-						(scopeSeen[scope] && Number(values.internet_seconds) < observed);
-				});
-				state = degraded ? 'degraded' : 'online';
-			}
+			degraded = [ 'wwan', 'ethwan' ].some(function(scope) {
+				var values = bucket[scope] || {};
+				return Number(values.outages) > 0 ||
+					(scopeSeen[scope] && Number(values.internet_seconds) < observed);
+			});
+			state = offline > 0 ? 'offline' : (degraded ? 'degraded' : 'online');
 		}
 		var stateText = {
 			online: _('Verified online'),
 			degraded: _('Uplink degraded; internet preserved'),
-			offline: _('Router-wide internet outage'),
+			offline: online > 0 ? _('Intermittent router-wide outage') : _('Router-wide internet outage'),
 			unobserved: _('Not observed')
 		}[state];
-		var coverage = Math.round(observed * 100 / bucketSeconds);
-		var background = observed > 0 && observed < bucketSeconds
-			? 'linear-gradient(to right,%s 0%%,%s %d%%,%s %d%%,%s 100%%)'.format(colors[state], colors[state], coverage, colors.unobserved, coverage, colors.unobserved)
-			: colors[state];
+		var verifiedPercent = Math.round(online * 100 / bucketSeconds);
+		var observedPercent = Math.round(observed * 100 / bucketSeconds);
+		var verifiedColor = degraded && offline == 0 ? colors.degraded : colors.online;
+		var background = observed > 0
+			? 'linear-gradient(to right,%s 0%%,%s %d%%,%s %d%%,%s %d%%,%s %d%%,%s 100%%)'.format(
+				verifiedColor, verifiedColor, verifiedPercent,
+				colors.offline, verifiedPercent, colors.offline, observedPercent,
+				colors.unobserved, observedPercent, colors.unobserved)
+			: colors.unobserved;
+		var detail = _('%s verified; %s router-wide outage; %s observed').format(
+			formatDuration(online),
+			formatDuration(offline),
+			formatDuration(observed));
 		cells.push(E('span', {
 			'aria-hidden': 'true',
 			'style': 'display:block;height:1.35em;background:%s'.format(background),
-			'title': _('%s to %s: %s; observed %s').format(formatDate(started), formatDate(started + bucketSeconds), stateText, formatDuration(observed))
+			'title': _('%s to %s: %s; %s').format(formatDate(started), formatDate(started + bucketSeconds), stateText, detail)
 		}));
+		detailRows.push(E('tr', { 'class': 'tr' }, [
+			E('td', { 'class': 'td left' }, [ _('%s to %s').format(formatDate(started), formatDate(started + bucketSeconds)) ]),
+			E('td', { 'class': 'td right' }, [ formatDuration(observed) ]),
+			E('td', { 'class': 'td right' }, [ formatDuration(online) ]),
+			E('td', { 'class': 'td right' }, [ formatDuration(offline) ]),
+			E('td', { 'class': 'td left' }, [ stateText ])
+		]));
 		[ 'wwan', 'ethwan' ].forEach(function(scope) {
 			var values = bucket && bucket[scope] || {};
 			if (Number(values.link_seconds) > 0 || Number(values.outages) > 0)
@@ -145,7 +168,7 @@ function timelineView(data) {
 	var legend = [
 		[ 'online', _('Online') ],
 		[ 'degraded', _('Uplink degraded') ],
-		[ 'offline', _('Router-wide outage') ],
+		[ 'offline', _('Router-wide outage time') ],
 		[ 'unobserved', _('Not observed') ]
 	].map(function(item) {
 		return E('span', { 'style': 'white-space:nowrap' }, [
@@ -163,7 +186,11 @@ function timelineView(data) {
 			E('span', { 'class': 'cbi-section-descr' }, [ _('24 hours ago') ]),
 			E('span', { 'class': 'cbi-section-descr' }, [ _('Now') ])
 		]),
-		E('div', { 'class': 'cbi-section-descr', 'style': 'display:flex;flex-wrap:wrap;gap:.4em 1em;margin-top:.35em' }, legend)
+		E('div', { 'class': 'cbi-section-descr', 'style': 'display:flex;flex-wrap:wrap;gap:.4em 1em;margin-top:.35em' }, legend),
+		E('details', { 'style': 'margin-top:.65em' }, [
+			E('summary', { 'style': 'cursor:pointer' }, [ _('View accessible timeline details') ]),
+			E('div', { 'style': 'overflow-x:auto;margin-top:.5em' }, [ E('table', { 'class': 'table' }, detailRows) ])
+		])
 	]);
 }
 

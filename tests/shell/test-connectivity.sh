@@ -111,6 +111,7 @@ status=$(TR_CONNECTIVITY_RUNTIME_DIR="${runtime_dir}" "${utility}" status)
 assert_contains "${status}" '"running":true' 'monitor status'
 assert_contains "${status}" '"observed_seconds":40' 'router-on denominator'
 assert_contains "${status}" '"probe_age_seconds":0,"probe_stale_after_seconds":21,"probe_stale":false,"rolling_window_seconds":86400' 'probe freshness contract'
+assert_contains "${status}" '"coverage_24h_seconds":40,"coverage_24h_percent":0.04,"coverage_sufficient":false' 'partial observation coverage'
 assert_contains "${status}" '"routing":{"active_uplink":"wwan","active_device":"wwan0","active_internet_up":true,"backup_uplink":"ethwan","backup_internet_up":false,"online_uplinks":1,"redundancy_verified":false}' 'active route without verified backup'
 assert_contains "${status}" '"overall":{"link_up":1,"internet_up":1,"failure_reason":"none","link_up_seconds":20,"current_link_seconds":10,"current_internet_seconds":10,"disconnects":1,"reconnects":1,"last_disconnect_at":1700000020,"last_reconnect_at":1700000030' 'overall transition and current-session metrics'
 assert_contains "${status}" '"internet_up_seconds":20,"internet_percent":50.00,"percentage_basis":"router_time"' 'overall router-time availability'
@@ -122,6 +123,7 @@ assert_contains "${status}" '"ethwan":{"link_up":0,"internet_up":0,"failure_reas
 assert_contains "${status}" '"internet_percent":null,"percentage_basis":"link_time"' 'never-linked Ethernet percentage'
 assert_contains "${status}" '"internet_24h_percent":null,"outages_24h":0' 'never-linked Ethernet rolling percentage'
 assert_contains "${status}" '"outages":[{"scope":"overall","service_impact":true,"started_at":1700000020,"ended_at":1700000030,"duration_seconds":10,"reason":"link_down"},{"scope":"wwan","service_impact":false,"started_at":1700000020,"ended_at":1700000030,"duration_seconds":10,"reason":"link_down"}]' 'outage service-impact classification'
+assert_contains "${status}" '"timeline":[{"started_at":1699999200,"observed_seconds":40,"internet_seconds":20,"outages":1,"wwan":{"link_seconds":20,"internet_seconds":20,"outages":1},"ethwan":{"link_seconds":0,"internet_seconds":0,"outages":0}}]' 'rolling timeline contract'
 
 TR_CONNECTIVITY_RUNTIME_DIR="${runtime_dir}" "${utility}" event invalid ifup
 [[ -z $(find "${runtime_dir}/events" -type f -print -quit) ]] || fail 'invalid interface event was queued'
@@ -134,13 +136,15 @@ grep -Fq 'wwan_disconnects=1' "${state_file}" || fail 'shutdown checkpoint is mi
 grep -Fq $'overall\t1700000020\t1700000030\t10\tlink_down' "${state_file%/*}/connectivity.history" || fail 'shutdown checkpoint is missing outage history'
 grep -Fq $'1699999200\t40\t20\t1\t20\t20\t1\t0\t0\t0' "${state_file%/*}/connectivity.window" || fail 'shutdown checkpoint is missing rolling metrics'
 
+printf '100.00 0.00\n' >"${tmp_dir}/uptime"
 PATH="${mock_bin}:${PATH}" MOCK_STATE_DIR="${tmp_dir}" TR_CONNECTIVITY_RUNTIME_DIR="${runtime_dir}" \
 TR_CONNECTIVITY_STATE_FILE="${state_file}" TR_CONNECTIVITY_BOOT_ID_FILE="${tmp_dir}/boot_id" \
 TR_CONNECTIVITY_UPTIME_FILE="${tmp_dir}/uptime" TR_CONNECTIVITY_MAX_LOOPS=1 "${utility}" run
 restart_status=$(TR_CONNECTIVITY_RUNTIME_DIR="${runtime_dir}" "${utility}" status)
-assert_contains "${restart_status}" '"current_link_seconds":10' 'current connection duration after service restart'
-assert_contains "${restart_status}" '"current_internet_seconds":10' 'verified connection duration after service restart'
+assert_contains "${restart_status}" '"current_link_seconds":70' 'current connection duration after service restart'
+assert_contains "${restart_status}" '"current_internet_seconds":70' 'verified connection duration after service restart'
 assert_contains "${restart_status}" '"observed_seconds":40' 'service restart must not double-count router time'
+assert_contains "${restart_status}" '"coverage_24h_seconds":40' 'monitor downtime must remain unobserved'
 
 redundant_runtime=${tmp_dir}/redundant-run
 redundant_state=${tmp_dir}/redundant-state/connectivity.state
@@ -238,6 +242,19 @@ TR_CONNECTIVITY_UPTIME_FILE="${tmp_dir}/uptime" TR_CONNECTIVITY_MAX_LOOPS=1 "${u
 window_status=$(TR_CONNECTIVITY_RUNTIME_DIR="${window_runtime}" "${utility}" status)
 assert_contains "${window_status}" '"observed_24h_seconds":110,"internet_24h_seconds":90,"internet_24h_percent":81.81,"outages_24h":2' 'rolling window excludes expired router samples'
 assert_contains "${window_status}" '"observed_24h_seconds":80,"internet_24h_seconds":70,"internet_24h_percent":87.50,"outages_24h":3' 'rolling window excludes expired uplink samples'
+[[ "${window_status}" != *'"started_at":1699912800'* ]] || fail 'expired bucket leaked into timeline response'
+
+coverage_runtime=${tmp_dir}/coverage-run
+coverage_state=${tmp_dir}/coverage-state/connectivity.state
+mkdir -p "${coverage_runtime}" "${coverage_state%/*}"
+printf '1699999200\t3600\t3500\t0\t3600\t3500\t0\t0\t0\t0\n' >"${coverage_state%/*}/connectivity.window"
+printf '10.00 0.00\n' >"${tmp_dir}/uptime"
+printf '0\n' >"${tmp_dir}/phase"
+PATH="${mock_bin}:${PATH}" MOCK_STATE_DIR="${tmp_dir}" TR_CONNECTIVITY_RUNTIME_DIR="${coverage_runtime}" \
+TR_CONNECTIVITY_STATE_FILE="${coverage_state}" TR_CONNECTIVITY_BOOT_ID_FILE="${tmp_dir}/boot_id" \
+TR_CONNECTIVITY_UPTIME_FILE="${tmp_dir}/uptime" TR_CONNECTIVITY_MAX_LOOPS=1 "${utility}" run
+coverage_status=$(TR_CONNECTIVITY_RUNTIME_DIR="${coverage_runtime}" "${utility}" status)
+assert_contains "${coverage_status}" '"coverage_24h_seconds":3610,"coverage_24h_percent":4.17,"coverage_sufficient":true' 'minimum observation coverage'
 
 reset_runtime=${tmp_dir}/reset-run
 reset_state=${tmp_dir}/reset-state/connectivity.state

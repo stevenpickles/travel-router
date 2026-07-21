@@ -21,6 +21,7 @@ HISTORY_LIMIT=20
 WINDOW_SECONDS=86400
 WINDOW_BUCKET_SECONDS=900
 WINDOW_BUCKET_LIMIT=96
+MIN_COVERAGE_SECONDS=3600
 
 usage() {
 	cat <<'EOF'
@@ -292,6 +293,8 @@ calculate_window_metrics() {
 		set_value "${scope}_window_online" 0
 		set_value "${scope}_window_outages" 0
 	done
+	current_bucket=0
+	oldest_bucket=0
 	current_bucket=$(window_bucket_now) || return 0
 	oldest_bucket=$((current_bucket - WINDOW_SECONDS + WINDOW_BUCKET_SECONDS))
 	[ -s "${LIVE_WINDOW_FILE}" ] || return 0
@@ -316,6 +319,27 @@ calculate_window_metrics() {
 	done <"${LIVE_WINDOW_FILE}"
 }
 
+write_timeline_json() {
+	separator=''
+	[ "${current_bucket}" -gt 0 ] || return 0
+	[ -s "${LIVE_WINDOW_FILE}" ] || return 0
+	sort -n "${LIVE_WINDOW_FILE}" | while IFS="$(printf '\t')" read -r row_bucket row_observed row_online row_overall_outages row_wwan_link row_wwan_online row_wwan_outages row_ethwan_link row_ethwan_online row_ethwan_outages; do
+		if ! is_uint "${row_bucket}" || [ "${row_bucket}" -lt "${oldest_bucket}" ] || [ "${row_bucket}" -gt "${current_bucket}" ]; then
+			continue
+		fi
+		if ! { is_uint "${row_observed}" && is_uint "${row_online}" && is_uint "${row_overall_outages}" && \
+			is_uint "${row_wwan_link}" && is_uint "${row_wwan_online}" && is_uint "${row_wwan_outages}" && \
+			is_uint "${row_ethwan_link}" && is_uint "${row_ethwan_online}" && is_uint "${row_ethwan_outages}"; }; then
+			continue
+		fi
+		printf '%s{"started_at":%s,"observed_seconds":%s,"internet_seconds":%s,"outages":%s,"wwan":{"link_seconds":%s,"internet_seconds":%s,"outages":%s},"ethwan":{"link_seconds":%s,"internet_seconds":%s,"outages":%s}}' \
+			"${separator}" "${row_bucket}" "${row_observed}" "${row_online}" "${row_overall_outages}" \
+			"${row_wwan_link}" "${row_wwan_online}" "${row_wwan_outages}" \
+			"${row_ethwan_link}" "${row_ethwan_online}" "${row_ethwan_outages}"
+		separator=','
+	done
+}
+
 write_status() {
 	temporary=${STATUS_FILE}.tmp.$$
 	generated_at=$(epoch_now)
@@ -327,10 +351,14 @@ write_status() {
 		[ "${probe_age}" -le "${probe_stale_after}" ] || probe_stale=true
 	fi
 	calculate_window_metrics
+	coverage_seconds=${overall_window_denominator}
+	[ "${coverage_seconds}" -le "${WINDOW_SECONDS}" ] || coverage_seconds=${WINDOW_SECONDS}
+	coverage_percent=$(percentage "${coverage_seconds}" "${WINDOW_SECONDS}")
+	if [ "${coverage_seconds}" -ge "${MIN_COVERAGE_SECONDS}" ]; then coverage_sufficient=true; else coverage_sufficient=false; fi
 	{
-		printf '{"running":true,"generated_at":%s,"period_started_at":%s,"observed_seconds":%s,"last_probe_at":%s,"probe_age_seconds":%s,"probe_stale_after_seconds":%s,"probe_stale":%s,"rolling_window_seconds":%s,"routing":{"active_uplink":"%s","active_device":"%s","active_internet_up":%s,"backup_uplink":"%s","backup_internet_up":%s,"online_uplinks":%s,"redundancy_verified":%s},"scopes":{' \
+		printf '{"running":true,"generated_at":%s,"period_started_at":%s,"observed_seconds":%s,"last_probe_at":%s,"probe_age_seconds":%s,"probe_stale_after_seconds":%s,"probe_stale":%s,"rolling_window_seconds":%s,"coverage_24h_seconds":%s,"coverage_24h_percent":%s,"coverage_sufficient":%s,"routing":{"active_uplink":"%s","active_device":"%s","active_internet_up":%s,"backup_uplink":"%s","backup_internet_up":%s,"online_uplinks":%s,"redundancy_verified":%s},"scopes":{' \
 			"${generated_at}" "${period_started_at}" "${observed_seconds}" "${last_probe_at}" "${probe_age}" "${probe_stale_after}" "${probe_stale}" "${WINDOW_SECONDS}" \
-			"${active_uplink}" "${active_device}" "${active_internet}" "${backup_uplink}" "${backup_internet}" "${online_uplinks}" "${redundancy_verified}"
+			"${coverage_seconds}" "${coverage_percent}" "${coverage_sufficient}" "${active_uplink}" "${active_device}" "${active_internet}" "${backup_uplink}" "${backup_internet}" "${online_uplinks}" "${redundancy_verified}"
 		separator=''
 		for scope in overall wwan ethwan; do
 			link=$(get_value "${scope}_link")
@@ -380,6 +408,8 @@ write_status() {
 				separator=','
 			done <"${LIVE_HISTORY_FILE}"
 		fi
+		printf '],"timeline":['
+		write_timeline_json
 		printf ']}\n'
 	} >"${temporary}" || return 1
 	chmod 0644 "${temporary}"
@@ -740,7 +770,10 @@ run_monitor() {
 	fi
 	boot_id=${current_boot_id}
 	now=$(monotonic_now)
-	if [ "${last_mono}" -eq 0 ] || [ "${last_mono}" -gt "${now}" ]; then
+	if [ "${same_boot}" -eq 1 ] && [ "${last_mono}" -lt "${now}" ]; then
+		# Preserve session start times, but do not invent observations while the monitor was stopped.
+		last_mono=${now}
+	elif [ "${last_mono}" -eq 0 ] || [ "${last_mono}" -gt "${now}" ]; then
 		last_mono=0
 		accumulate_to "${now}"
 	fi

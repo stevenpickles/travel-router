@@ -14,7 +14,7 @@
 
 Hotel Wi-Fi operators, captive portals, neighboring clients, and a malicious DHCP/DNS server are untrusted. firewall4 rejects unsolicited WAN input and forwarding, but the upstream can still observe timing and unencrypted traffic, manipulate DNS replies, block VPNs, and present deceptive portals. Validate portal domains and certificates. Prefer HTTPS or a separately reviewed VPN after connectivity is established.
 
-DNS rebinding protection and local caching reduce some risks but do not make upstream DNS trustworthy. Captive-portal probes may intentionally use HTTP. Travelmate can reconnect to saved networks; review saved SSIDs and avoid auto-joining ambiguous names.
+DNS rebinding protection and local caching reduce some risks but do not make upstream DNS trustworthy. Captive-portal probes intentionally use HTTP so interception and replacement content remain detectable. By default, each linked uplink contacts Google, Microsoft, and Mozilla connectivity endpoints and sends ICMP echo requests to Cloudflare and Google public resolver addresses once per minute; these providers can observe the router's public source address and timing. Probe requests contain no configured credentials. Travelmate can reconnect to saved networks; review saved SSIDs and avoid auto-joining ambiguous names.
 
 NAT does not protect clients from malicious content, compromised local peers, application vulnerabilities, tracking, or endpoint theft. Keep endpoints patched, use their local firewalls, encrypt sensitive traffic, and isolate high-risk devices in a later design if needed.
 

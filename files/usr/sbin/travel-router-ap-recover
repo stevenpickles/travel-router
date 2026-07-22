@@ -1,0 +1,193 @@
+#!/bin/sh
+set -eu
+
+UCI=${TR_AP_RECOVER_UCI:-/sbin/uci}
+UBUS=${TR_AP_RECOVER_UBUS:-/bin/ubus}
+IW=${TR_AP_RECOVER_IW:-/usr/sbin/iw}
+FLOCK=${TR_AP_RECOVER_FLOCK:-/usr/bin/flock}
+LOGGER=${TR_AP_RECOVER_LOGGER:-/usr/bin/logger}
+SLEEP=${TR_AP_RECOVER_SLEEP:-/bin/sleep}
+DATE=${TR_AP_RECOVER_DATE:-/bin/date}
+PHY_ROOT=${TR_AP_RECOVER_PHY_ROOT:-/sys/class/ieee80211}
+LOCK_FILE=${TR_AP_RECOVER_LOCK_FILE:-/var/lock/travel-router-ap-recover.lock}
+LAST_FILE=${TR_AP_RECOVER_LAST_FILE:-/tmp/travel-router-ap-recover.last}
+MIN_INTERVAL=${TR_AP_RECOVER_MIN_INTERVAL:-30}
+SETTLE_SECONDS=${TR_AP_RECOVER_SETTLE_SECONDS:-2}
+VERIFY_ATTEMPTS=${TR_AP_RECOVER_VERIFY_ATTEMPTS:-10}
+
+usage() {
+	cat <<'EOF'
+Usage:
+  travel-router-ap-recover recover PHY
+  travel-router-ap-recover status PHY
+
+PHY must be the current kernel PHY name, such as phy4. Recovery only acts
+when PHY matches the stable path of an enabled AP attached to the LAN.
+EOF
+}
+
+log() {
+	level=$1
+	shift
+	"${LOGGER}" -p "user.${level}" -t travel-router-ap-recover "$*" 2>/dev/null || true
+	if [ "${TR_AP_RECOVER_VERBOSE:-0}" = '1' ]; then
+		printf '%s: %s\n' "${level}" "$*"
+	fi
+}
+
+validate_phy() {
+	case $1 in
+	phy*) suffix=${1#phy} ;;
+	*) return 1 ;;
+	esac
+	case ${suffix} in
+	''|*[!0-9]*) return 1 ;;
+	esac
+	[ -e "${PHY_ROOT}/${1}/device" ]
+}
+
+uci_get() {
+	"${UCI}" -q get "$1" 2>/dev/null || true
+}
+
+phy_matches_path() {
+	phy=$1
+	configured_path=$2
+	[ -n "${configured_path}" ] || return 1
+	actual_path=$(readlink -f "${PHY_ROOT}/${phy}/device" 2>/dev/null) || return 1
+	case ${actual_path} in
+	*"${configured_path}") return 0 ;;
+	esac
+	return 1
+}
+
+matching_ap_radio() {
+	phy=$1
+	sections=$("${UCI}" -q show wireless 2>/dev/null |
+		sed -n 's/^wireless\.\([^.=]*\)=wifi-iface$/\1/p' || true)
+	for section in ${sections}; do
+		case ${section} in *[!a-zA-Z0-9_]*) continue ;; esac
+		[ "$(uci_get "wireless.${section}.mode")" = 'ap' ] || continue
+		[ "$(uci_get "wireless.${section}.disabled")" != '1' ] || continue
+		network=$(uci_get "wireless.${section}.network")
+		case " ${network} " in *' lan '*) ;; *) continue ;; esac
+		radio=$(uci_get "wireless.${section}.device")
+		case ${radio} in ''|*[!a-zA-Z0-9_]*) continue ;; esac
+		[ "$(uci_get "wireless.${radio}.disabled")" != '1' ] || continue
+		path=$(uci_get "wireless.${radio}.path")
+		if phy_matches_path "${phy}" "${path}"; then
+			printf '%s\n' "${radio}"
+			return 0
+		fi
+	done
+	return 1
+}
+
+ap_active_on_phy() {
+	phy=$1
+	"${IW}" dev 2>/dev/null | awk -v wanted="${phy}" '
+		/^phy#[0-9]+/ {
+			current = $1
+			sub(/^phy#/, "phy", current)
+			next
+		}
+		current == wanted && $1 == "type" && $2 == "AP" { found = 1 }
+		END { exit(found ? 0 : 1) }
+	'
+}
+
+recent_attempt() {
+	phy=$1
+	[ -s "${LAST_FILE}" ] || return 1
+	last_epoch=
+	last_phy=
+	read -r last_epoch last_phy <"${LAST_FILE}" || return 1
+	case ${last_epoch} in ''|*[!0-9]*) return 1 ;; esac
+	[ "${last_phy}" = "${phy}" ] || return 1
+	now=$("${DATE}" +%s)
+	[ $((now - last_epoch)) -lt "${MIN_INTERVAL}" ]
+}
+
+record_attempt() {
+	printf '%s %s\n' "$("${DATE}" +%s)" "$1" >"${LAST_FILE}"
+}
+
+recover() {
+	phy=$1
+	validate_phy "${phy}" || {
+		log err "invalid or unavailable PHY: ${phy}"
+		return 2
+	}
+	radio=$(matching_ap_radio "${phy}") || return 0
+	if ap_active_on_phy "${phy}"; then
+		log info "AP ${radio} is already active on ${phy}"
+		return 0
+	fi
+
+	exec 9>"${LOCK_FILE}"
+	if ! "${FLOCK}" -n 9; then
+		log info "recovery already in progress for ${radio}"
+		return 0
+	fi
+	if ap_active_on_phy "${phy}"; then
+		return 0
+	fi
+	if recent_attempt "${phy}"; then
+		log warning "rate-limited repeated recovery for ${radio} on ${phy}"
+		return 0
+	fi
+	record_attempt "${phy}"
+
+	log warning "recovering AP ${radio} after ${phy} re-enumeration"
+	payload=$(printf '{"device":"%s"}' "${radio}")
+	"${UBUS}" call network.wireless down "${payload}" >/dev/null 2>&1 ||
+		log warning "stale teardown reported an error for ${radio}; continuing"
+	"${SLEEP}" "${SETTLE_SECONDS}"
+	"${UBUS}" call network reload >/dev/null
+	"${UBUS}" call network.wireless up "${payload}" >/dev/null
+
+	attempt=0
+	while [ "${attempt}" -lt "${VERIFY_ATTEMPTS}" ]; do
+		if ap_active_on_phy "${phy}"; then
+			log notice "AP ${radio} recovered on ${phy}"
+			return 0
+		fi
+		attempt=$((attempt + 1))
+		"${SLEEP}" 1
+	done
+	log err "AP ${radio} did not recover on ${phy}"
+	return 1
+}
+
+status() {
+	phy=$1
+	validate_phy "${phy}" || {
+		printf 'PHY unavailable: %s\n' "${phy}" >&2
+		return 2
+	}
+	radio=$(matching_ap_radio "${phy}") || {
+		printf 'no enabled LAN AP is bound to %s\n' "${phy}"
+		return 1
+	}
+	if ap_active_on_phy "${phy}"; then
+		state=active
+	else
+		state=missing
+	fi
+	printf 'phy=%s radio=%s ap=%s\n' "${phy}" "${radio}" "${state}"
+}
+
+case ${1:-} in
+recover)
+	[ "$#" -eq 2 ] || { usage >&2; exit 2; }
+	recover "$2"
+	;;
+status)
+	[ "$#" -eq 2 ] || { usage >&2; exit 2; }
+	status "$2"
+	;;
+*)
+	usage >&2
+	exit 2
+	;;
+esac

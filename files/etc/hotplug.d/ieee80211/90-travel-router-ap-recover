@@ -1,0 +1,21 @@
+#!/bin/sh
+
+[ "${ACTION:-}" = 'add' ] || exit 0
+case ${DEVICENAME:-} in
+phy*) suffix=${DEVICENAME#phy} ;;
+*) exit 0 ;;
+esac
+case ${suffix} in
+''|*[!0-9]*) exit 0 ;;
+esac
+
+worker=${TR_AP_RECOVER_WORKER:-/usr/sbin/travel-router-ap-recover}
+delay=${TR_AP_RECOVER_HOTPLUG_DELAY:-2}
+[ -x "${worker}" ] || exit 0
+
+(
+	/bin/sleep "${delay}"
+	"${worker}" recover "${DEVICENAME}"
+) >/dev/null 2>&1 &
+
+exit 0
